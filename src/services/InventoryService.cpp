@@ -136,6 +136,10 @@ bool InventoryService::postMovement(const StockMovementRequest &request,
     }
 
     const QString type = request.documentType.trimmed().toUpper();
+    if (isLoanType(type)) {
+        setError(errorMessage, QStringLiteral("借料和归还请在借料管理中办理。"));
+        return false;
+    }
     if (inbound) {
         if (request.orderedQuantity < -QuantityTolerance
             || request.giftQuantity < -QuantityTolerance
@@ -739,6 +743,10 @@ QStringList InventoryService::reversibleSerialNumbers(qlonglong sourceItemId,
     const bool requireSerial = source.value(8).toBool();
 
     // 以下判断与 reverseItem 保持一致，避免界面提供必然失败的可撤销SN。
+    if (isLoanType(sourceType)) {
+        setError(errorMessage, QStringLiteral("借料和归还记录不支持撤销。"));
+        return {};
+    }
     if (sourceType == QStringLiteral("CX")) {
         setError(errorMessage, QStringLiteral(
             "撤销单（%1）是反向单据，不能再次撤销；如需恢复请在原业务中重新办理。")
@@ -882,6 +890,11 @@ bool InventoryService::reverseItem(const ReversalRequest &request,
     const double reversedGiftQuantity = source.value(16).toDouble();
 
     // 撤销单不能再撤销：必须在任何库存或单据变更之前拦截，避免出现循环反向业务。
+    if (isLoanType(sourceType)) {
+        setError(errorMessage, QStringLiteral("借料和归还记录不支持撤销。"));
+        rollback();
+        return false;
+    }
     if (sourceType == QStringLiteral("CX")) {
         setError(errorMessage, QStringLiteral(
             "撤销单（%1）是反向单据，不能再次撤销；如需恢复请在原业务中重新办理。")
@@ -1573,13 +1586,19 @@ bool InventoryService::attachSerialsToInbound(const StockMovementRequest &reques
         // 同物料的已出库SN重新确认为在库，并始终保留原SN主键和历史流水关联。
         QSqlQuery existing(m_database);
         existing.prepare(QStringLiteral(
-            "SELECT id,material_id,status FROM serial_numbers WHERE serial_no=?"));
+            "SELECT sn.id,sn.material_id,sn.status,EXISTS(SELECT 1 FROM material_loans l "
+            "WHERE l.id=sn.last_document_id AND l.return_document_id IS NULL) "
+            "FROM serial_numbers sn WHERE sn.serial_no=?"));
         existing.addBindValue(serialNo);
         if (!existing.exec()) {
             setError(errorMessage, existing.lastError().text());
             return false;
         }
         if (existing.next()) {
+            if (existing.value(3).toBool()) {
+                setError(errorMessage, QStringLiteral("SN %1 正在借出，请先办理归还。").arg(serialNo));
+                return false;
+            }
             const qlonglong serialId = existing.value(0).toLongLong();
             if (existing.value(1).toLongLong() != request.materialId) {
                 setError(errorMessage,

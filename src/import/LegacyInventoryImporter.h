@@ -27,6 +27,7 @@ struct LegacyImportRow
     double quantity = 0.0;
     QString rawQuantity;
     QString message;
+    bool quantityProvided = false;
 };
 
 class LegacyInventoryImporter
@@ -55,6 +56,12 @@ struct MaterialImportRow
     QString specification;
     QString categoryCode;
     QString categoryName;
+    bool specificationProvided = true;
+    bool brandProvided = true;
+    bool minimumStockProvided = true;
+    bool warehouseProvided = true;
+    bool locationProvided = true;
+    bool notesProvided = true;
     QString processingMethod;
     bool processingMethodProvided = false;
     QString unit;

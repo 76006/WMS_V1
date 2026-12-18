@@ -15,6 +15,7 @@ int main(int argc, char **argv)
     const QMap<QString, OfficeFormKind> kinds = {
         {"inspection", OfficeFormKind::Inspection}, {"productionIssue", OfficeFormKind::ProductionIssue},
         {"rawInbound", OfficeFormKind::RawMaterialInbound}, {"finishedInbound", OfficeFormKind::FinishedGoodsInbound},
+        {"semiFinishedInbound", OfficeFormKind::SemiFinishedInbound},
         {"stockOutbound", OfficeFormKind::StockOutbound}, {"deliveryConfirmation", OfficeFormKind::DeliveryConfirmation}
     };
     for (const auto &profile : {"ICE_BEAUTY", "MEI_JING_LING"}) {

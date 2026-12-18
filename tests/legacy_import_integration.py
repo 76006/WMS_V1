@@ -128,7 +128,7 @@ def main():
             name, env = target(product)
             with sqlite3.connect(source) as c:
                 c.execute('INSERT INTO schema_migrations(version) VALUES(?)',
-                          (26 if product == 'ICE_BEAUTY' else 5000000000,))
+                          (29 if product == 'ICE_BEAUTY' else 5000000000,))
                 c.execute('DELETE FROM schema_migrations WHERE version=18')
             unrelated = folder / 'unrelated.db'
             with sqlite3.connect(unrelated) as c:
@@ -256,7 +256,7 @@ def main():
             assert scalar(name,"SELECT count(*) FROM materials WHERE code='OTHER-MAT'")=='0'
             assert scalar(name,'SELECT count(*) FROM business_documents')=='1'
             assert scalar(name,'SELECT count(*) FROM network_requests')=='0'
-            assert scalar(name, 'SELECT max(version) FROM schema_migrations') == '25'
+            assert scalar(name, 'SELECT max(version) FROM schema_migrations') == '28'
             if product == 'ICE_BEAUTY':
                 branch = folder / 'forked.db'
                 with sqlite3.connect(source) as original, sqlite3.connect(branch) as copy:
@@ -273,6 +273,12 @@ def main():
             with sqlite3.connect(folder / 'ICE_BEAUTY.db') as original, sqlite3.connect(source) as copy:
                 original.backup(copy)
             with sqlite3.connect(source) as c:
+                c.execute('DROP VIEW stock_with_loans')
+                c.execute('DROP TABLE material_loan_renewals')
+                c.execute('DROP TABLE material_loans')
+                c.execute('ALTER TABLE warehouses DROP COLUMN issue_department')
+                c.execute('ALTER TABLE inspection_result_items DROP COLUMN refund_quantity')
+                c.execute('ALTER TABLE inspection_notice_items DROP COLUMN refund_quantity')
                 c.execute('DELETE FROM schema_migrations WHERE version>?', (version,))
                 c.execute('INSERT OR IGNORE INTO schema_migrations(version) VALUES(18)')
                 if version < 24:
@@ -289,7 +295,7 @@ def main():
             name, env = target('ICE_BEAUTY')
             migrate(source, 'ICE_BEAUTY', env)
             assert scalar(name, 'SELECT count(*) FROM materials') == '2'
-            base.expect(True, f'v{version} snapshot upgrades to v25 without modifying the original')
+            base.expect(True, f'v{version} snapshot upgrades to v28 without modifying the original')
         # Start with real pre-v25 layouts, including both incompatible versions numbered 22.
         for version, standalone in [(22, True), (22, False), (23, False), (24, False)]:
             source = folder / f'historical-{version}-{standalone}.db'

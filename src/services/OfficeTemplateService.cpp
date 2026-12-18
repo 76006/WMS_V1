@@ -2,6 +2,7 @@
 #include "services/ProductionTask.h"
 
 #include "core/SystemProfile.h"
+#include "core/IssueDepartment.h"
 #include "import/JsonFormRenderer.h"
 
 #include "services/AttachmentService.h"
@@ -31,6 +32,7 @@
 #include <QUuid>
 #include <QVariant>
 
+#include <algorithm>
 #include <utility>
 
 namespace {
@@ -113,6 +115,7 @@ QString formCode(OfficeFormKind kind)
     case OfficeFormKind::RawMaterialInbound: return QStringLiteral("rawInbound");
     case OfficeFormKind::ProductionIssue: return QStringLiteral("productionIssue");
     case OfficeFormKind::FinishedGoodsInbound: return QStringLiteral("finishedInbound");
+    case OfficeFormKind::SemiFinishedInbound: return QStringLiteral("semiFinishedInbound");
     case OfficeFormKind::StockOutbound: return QStringLiteral("stockOutbound");
     case OfficeFormKind::DeliveryConfirmation: return QStringLiteral("deliveryConfirmation");
     }
@@ -126,12 +129,54 @@ bool formKindFromCode(const QString &code, OfficeFormKind *kind)
         {QStringLiteral("rawInbound"), OfficeFormKind::RawMaterialInbound},
         {QStringLiteral("productionIssue"), OfficeFormKind::ProductionIssue},
         {QStringLiteral("finishedInbound"), OfficeFormKind::FinishedGoodsInbound},
+        {QStringLiteral("semiFinishedInbound"), OfficeFormKind::SemiFinishedInbound},
         {QStringLiteral("stockOutbound"), OfficeFormKind::StockOutbound},
         {QStringLiteral("deliveryConfirmation"), OfficeFormKind::DeliveryConfirmation}
     };
     const auto it = kinds.constFind(code);
     if (it == kinds.cend()) return false;
     if (kind) *kind = it.value();
+    return true;
+}
+
+bool postedReceiptKind(QSqlDatabase database, qlonglong documentId,
+                       OfficeFormKind *kind, QString *error)
+{
+    QSqlQuery query(database);
+    query.prepare(QStringLiteral(
+        "SELECT s.stage_key,MIN(CASE WHEN c.code='SEMI' THEN 1 ELSE 0 END) "
+        "FROM business_document_items i JOIN materials m ON m.id=i.material_id "
+        "LEFT JOIN material_categories c ON c.id=m.category_id "
+        "LEFT JOIN production_document_stages s ON s.document_id=i.document_id "
+        "WHERE i.document_id=? GROUP BY s.stage_key"));
+    query.addBindValue(documentId);
+    if (!query.exec() || !query.next()) {
+        setError(error, QStringLiteral("无法识别入库物料或完工阶段。%1").arg(query.lastError().text()));
+        return false;
+    }
+    *kind = OfficeTemplateService::productionInboundKind(query.value(0).toString(), query.value(1).toBool());
+    return true;
+}
+
+// Keep the original form and attachment IDs when regenerating a receipt created under the old kind.
+bool changeReceiptKind(QSqlDatabase database, qlonglong documentId, const QString &oldCode,
+                       const QString &newCode, QString &payload, QString *error)
+{
+    auto snapshot = QJsonDocument::fromJson(payload.toUtf8()).object();
+    snapshot.insert(QStringLiteral("kind"), newCode);
+    const QString updated = QString::fromUtf8(QJsonDocument(snapshot).toJson(QJsonDocument::Compact));
+    QSqlQuery query(database);
+    query.prepare(QStringLiteral("UPDATE document_forms SET form_kind=?,payload=?,status='PENDING' "
+                                 "WHERE document_id=? AND form_kind=?"));
+    query.addBindValue(newCode);
+    query.addBindValue(updated);
+    query.addBindValue(documentId);
+    query.addBindValue(oldCode);
+    if (!query.exec() || query.numRowsAffected() != 1) {
+        setError(error, QStringLiteral("更新入库表单类型失败，请刷新后重试。%1").arg(query.lastError().text()));
+        return false;
+    }
+    payload = updated;
     return true;
 }
 
@@ -170,10 +215,26 @@ QString OfficeTemplateService::formTitle(OfficeFormKind kind)
     case OfficeFormKind::RawMaterialInbound: return QStringLiteral("原材料入库单");
     case OfficeFormKind::ProductionIssue: return QStringLiteral("领料单");
     case OfficeFormKind::FinishedGoodsInbound: return QStringLiteral("成品入库单");
+    case OfficeFormKind::SemiFinishedInbound: return QStringLiteral("半成品入库单");
     case OfficeFormKind::StockOutbound: return QStringLiteral("出库单");
     case OfficeFormKind::DeliveryConfirmation: return QStringLiteral("送货确认单");
     }
     return QStringLiteral("业务单据");
+}
+
+OfficeFormKind OfficeTemplateService::productionInboundKind(const QString &stageKey, bool allSemiFinished)
+{
+    if ((!stageKey.isEmpty() && stageKey != QStringLiteral("0")) || allSemiFinished)
+        return OfficeFormKind::SemiFinishedInbound;
+    return OfficeFormKind::FinishedGoodsInbound;
+}
+
+OfficeFormKind OfficeTemplateService::productionInboundKind(const QString &stageKey,
+                                                           const QList<OfficeTemplateLine> &lines)
+{
+    return productionInboundKind(stageKey, !lines.isEmpty()
+        && std::all_of(lines.cbegin(), lines.cend(),
+                       [](const OfficeTemplateLine &line) { return line.semiFinishedMaterial; }));
 }
 
 QString OfficeTemplateService::templateFileName(OfficeFormKind kind)
@@ -292,8 +353,9 @@ QList<OfficeTemplateLine> OfficeTemplateService::materialLines(
     QList<OfficeTemplateLine> result;
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
-        "SELECT m.code,m.name,m.specification,m.unit,m.unit_usage,b.supplier "
+        "SELECT m.code,m.name,m.specification,m.unit,m.unit_usage,b.supplier,c.code "
         "FROM materials m LEFT JOIN batches b ON b.material_id=m.id AND b.batch_no=? "
+        "LEFT JOIN material_categories c ON c.id=m.category_id "
         "WHERE m.id=?"));
     for (const StockMovementRequest &source : lines) {
         query.bindValue(0, source.batchNo.trimmed());
@@ -311,6 +373,7 @@ QList<OfficeTemplateLine> OfficeTemplateService::materialLines(
         line.specification = query.value(2).toString();
         line.unit = query.value(3).toString();
         line.unitUsage = query.value(4).toDouble();
+        line.semiFinishedMaterial = query.value(6).toString() == QStringLiteral("SEMI");
         if (source.unitUsage >= 0.0) line.unitUsage = source.unitUsage;
         line.quantity = source.quantity;
         line.batchNo = source.batchNo;
@@ -945,7 +1008,7 @@ bool OfficeTemplateService::retryIncompleteDocumentForms(QSqlDatabase database,
     if (records.isEmpty()) return true;
 
     bool allCompleted = true;
-    for (const QPair<qlonglong, QString> &record : std::as_const(records)) {
+    for (auto &record : records) {
         OfficeTemplateDocument document;
         QString parseError;
         if (!documentFromPayload(record.second, &document, &parseError)) {
@@ -956,6 +1019,17 @@ bool OfficeTemplateService::retryIncompleteDocumentForms(QSqlDatabase database,
             if (errors) errors->append(message);
             allCompleted = false;
             continue;
+        }
+        if (document.kind == OfficeFormKind::FinishedGoodsInbound) {
+            OfficeFormKind kind;
+            if (!postedReceiptKind(database, documentId, &kind, &parseError)
+                || (kind != document.kind && !changeReceiptKind(database, documentId,
+                    formCode(document.kind), formCode(kind), record.second, &parseError))) {
+                if (errors) errors->append(parseError);
+                allCompleted = false;
+                continue;
+            }
+            document.kind = kind;
         }
         const QString title = formTitle(document.kind);
         bool formCompleted = false;
@@ -1090,6 +1164,7 @@ bool OfficeTemplateService::persistDocumentForm(QSqlDatabase database,
             OfficeFormKind::RawMaterialInbound,
             OfficeFormKind::ProductionIssue,
             OfficeFormKind::FinishedGoodsInbound,
+            OfficeFormKind::SemiFinishedInbound,
             OfficeFormKind::StockOutbound,
             OfficeFormKind::DeliveryConfirmation
         };
@@ -1179,6 +1254,7 @@ bool OfficeTemplateService::synchronizeDocumentForms(QSqlDatabase database,
     QString productName = header.value(16).toString();
     QString productModel = header.value(17).toString();
     double formUnitCount = header.value(18).toDouble();
+    QString receiptStageName;
     if (!header.value(19).toString().isEmpty()) {
         ProductionTask task;
         QString error;
@@ -1187,6 +1263,8 @@ bool OfficeTemplateService::synchronizeDocumentForms(QSqlDatabase database,
             return false;
         }
         if (const auto *stage = task.stage(header.value(19).toString())) {
+            if (header.value(1).toString() == QStringLiteral("CPRK"))
+                receiptStageName = task.receiptMaterialName(stage->key, {});
             productName = stage->name;
             productModel = stage->model;
             // Older stage forms counted stage units before issue slips stored whole-machine counts.
@@ -1223,7 +1301,7 @@ bool OfficeTemplateService::synchronizeDocumentForms(QSqlDatabase database,
     while (lines.next()) {
         OfficeTemplateLine line;
         line.materialCode = lines.value(0).toString();
-        line.materialName = lines.value(1).toString();
+        line.materialName = receiptStageName.isEmpty() ? lines.value(1).toString() : receiptStageName;
         line.specification = lines.value(2).toString();
         line.unit = lines.value(3).toString();
         line.unitUsage = lines.value(4).toDouble();
@@ -1293,7 +1371,26 @@ bool OfficeTemplateService::synchronizeDocumentForms(QSqlDatabase database,
         desiredKinds.append(formCode(OfficeFormKind::ProductionIssue));
     } else if (documentType == QStringLiteral("CPRK")
                || documentType == QStringLiteral("SCWG")) {
-        desiredKinds.append(formCode(OfficeFormKind::FinishedGoodsInbound));
+        OfficeFormKind kind;
+        QString receiptError;
+        if (!postedReceiptKind(database, documentId, &kind, &receiptError)) {
+            if (errors) errors->append(receiptError);
+            return false;
+        }
+        const QString code = formCode(kind);
+        const QString previous = formCode(kind == OfficeFormKind::SemiFinishedInbound
+            ? OfficeFormKind::FinishedGoodsInbound : OfficeFormKind::SemiFinishedInbound);
+        if (!hasFormKind(code)) {
+            for (auto &record : records) {
+                if (record.first != previous) continue;
+                if (!changeReceiptKind(database, documentId, previous, code, record.second, &receiptError)) {
+                    if (errors) errors->append(receiptError);
+                    return false;
+                }
+                record.first = code;
+            }
+        }
+        desiredKinds.append(code);
     } else if (QStringList{QStringLiteral("CGRK"), QStringLiteral("TLRK"),
                            QStringLiteral("QTRK"), QStringLiteral("QC")}.contains(documentType)) {
         desiredKinds.append(formCode(OfficeFormKind::RawMaterialInbound));
@@ -1416,15 +1513,7 @@ bool OfficeTemplateService::synchronizeDocumentForms(QSqlDatabase database,
         }
         if (kind == OfficeFormKind::ProductionIssue
             && document.fields.value(QStringLiteral("receivingDepartment")).trimmed().isEmpty()) {
-            const QString department = (documentType == QStringLiteral("SCLL")
-                                        || documentType == QStringLiteral("SCTL"))
-                ? QStringLiteral("生产部")
-                : (documentType == QStringLiteral("SHLL")
-                   || documentType == QStringLiteral("WXLY")) ? QStringLiteral("售后部")
-                : (documentType == QStringLiteral("YFLL")
-                   || documentType == QStringLiteral("YPLY")) ? QStringLiteral("研发部")
-                                                           : QStringLiteral("其他");
-            document.fields.insert(QStringLiteral("receivingDepartment"), department);
+            document.fields.insert(QStringLiteral("receivingDepartment"), receivingDepartment(documentType));
         }
         if (kind == OfficeFormKind::Inspection && hasLegacyInspection) {
             // 送检单保留自己的编号、日期和委托信息，不替换成入库单的表头。

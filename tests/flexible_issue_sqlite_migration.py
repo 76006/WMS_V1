@@ -49,7 +49,7 @@ def main():
             for _ in range(2):
                 subprocess.run([exe, '--database', path, '--smoke-test'], env=env, check=True, timeout=30)
             with closing(sqlite3.connect(path)) as db, db:
-                assert db.execute('SELECT max(version) FROM schema_migrations').fetchone() == (25,), 'expected migration 25'
+                assert db.execute('SELECT max(version) FROM schema_migrations').fetchone() == (28,), 'expected migration 28'
                 assert db.execute('SELECT count(*) FROM process_boms').fetchone() == (0,)
                 assert db.execute('SELECT production_run_id,issue_unit_count FROM business_documents WHERE id=91').fetchone() == (81, 3 if standalone else None)
                 if version >= 23:

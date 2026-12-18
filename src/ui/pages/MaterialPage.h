@@ -4,6 +4,7 @@
 #include "services/ProcessBom.h"
 
 #include <QList>
+#include <QMap>
 #include <QSqlDatabase>
 #include <QWidget>
 
@@ -12,6 +13,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QSqlQueryModel;
+class QStandardItemModel;
 class QTabBar;
 class QTableView;
 class QTreeWidget;
@@ -68,6 +70,17 @@ private:
     QPushButton *m_projectButton = nullptr;
     QTableView *m_table = nullptr;
     QSqlQueryModel *m_model = nullptr;
+    QStandardItemModel *m_catalogModel = nullptr;
+    struct CatalogComponent {
+        int archiveRow = -1;
+        QStringList names;
+        QMap<QString, double> usageByProduct;
+        QVariant unitUsage(const QVariant &archiveUsage) const;
+    };
+    QMap<QString, CatalogComponent> catalogComponents(const QSqlQueryModel &archive, bool semiOnly,
+                                                      bool includeNamedOutputs, QStringList &errors) const;
+    void refreshCatalog(const QStringList &headers, bool semiOnly);
+    void updateMaterialActions();
     QLabel *m_countLabel = nullptr;
     QTabBar *m_viewTabs = nullptr;
     ProcessBom m_processBom;

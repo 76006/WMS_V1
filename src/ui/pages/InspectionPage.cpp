@@ -32,8 +32,8 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSet>
-#include <QSignalBlocker>
 #include <QSqlQuery>
+#include <QSqlError>
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTextEdit>
@@ -41,6 +41,7 @@
 #include <QUrl>
 #include <QUuid>
 
+#include <cmath>
 #include <utility>
 
 namespace {
@@ -60,30 +61,21 @@ constexpr auto AutomaticBatchProperty = "automaticBatch";
 constexpr auto NoticeItemIdProperty = "noticeItemId";
 constexpr int MaterialSupplierRole = Qt::UserRole + 2;
 
-QString statusText(const QString &status)
-{
-    if (status == QStringLiteral("PENDING")) return QStringLiteral("在检");
-    if (status == QStringLiteral("QUALIFIED")) return QStringLiteral("合格");
-    if (status == QStringLiteral("UNQUALIFIED")) return QStringLiteral("不合格");
-    if (status == QStringLiteral("USED")) return QStringLiteral("已入库");
-    if (status == QStringLiteral("CANCELLED")) return QStringLiteral("已取消");
-    return status;
-}
-
 QString quantityText(double value)
 {
     return QString::number(value, 'g', 12);
 }
 
-QString inspectionResultText(const InspectionNotice &notice)
+QString inspectionResultText(const InspectionResultRecord &record)
 {
-    if (notice.inspectionResult == QStringLiteral("PENDING")
-        && !notice.inspectionDate.isValid()) {
-        return QStringLiteral("待检验");
-    }
-    return QStringLiteral("合格%1个 不合格%2个")
-        .arg(quantityText(notice.qualifiedQuantity),
-             quantityText(notice.unqualifiedQuantity));
+    const double repair = qMax(0.0, record.unqualifiedQuantity - record.refundQuantity
+                                    - record.undisposedQuantity);
+    QString text = QStringLiteral("合格 %1，返修 %2，退款 %3")
+        .arg(quantityText(record.qualifiedQuantity), quantityText(repair),
+             quantityText(record.refundQuantity));
+    if (record.undisposedQuantity > 0.0000001)
+        text += QStringLiteral("，未登记处理方式 %1").arg(quantityText(record.undisposedQuantity));
+    return text;
 }
 
 OfficeTemplateDocument noticeTemplate(const InspectionNotice &notice)
@@ -576,13 +568,14 @@ class ResultDialog final : public QDialog
 {
 public:
     ResultDialog(QSqlDatabase database, Session session, qlonglong noticeId,
-                 qlonglong resultId = 0, QWidget *parent = nullptr)
+                 qlonglong resultId, QWidget *parent, bool dispositionOnly = false)
         : QDialog(parent), m_database(std::move(database)), m_session(std::move(session)),
           m_noticeId(noticeId), m_resultId(resultId)
     {
-        setWindowTitle(resultId > 0 ? QStringLiteral("修改本次检验记录")
-                                    : QStringLiteral("录入本次检验结果"));
-        resize(980, 620);
+        setWindowTitle(dispositionOnly ? QStringLiteral("处理上次不合格")
+                       : resultId > 0 ? QStringLiteral("修改本次检验记录")
+                                      : QStringLiteral("录入本次检验结果"));
+        resize(1100, 620);
         auto *root = new QVBoxLayout(this);
         auto *form = new QFormLayout;
         m_date = new QDateEdit(QDate::currentDate(), this);
@@ -595,6 +588,10 @@ public:
         m_conclusion = new QTextEdit(this);
         m_attachment = new QLabel(QStringLiteral("尚未选择新附件"), this);
         auto *choose = new QPushButton(QStringLiteral("选择检验附件"), this);
+        choose->setVisible(!dispositionOnly);
+        m_date->setReadOnly(dispositionOnly);
+        m_inspector->setReadOnly(dispositionOnly);
+        m_conclusion->setReadOnly(dispositionOnly);
         auto *attachmentRow = new QWidget(this);
         auto *attachmentLayout = new QHBoxLayout(attachmentRow);
         attachmentLayout->setContentsMargins(0, 0, 0, 0);
@@ -608,11 +605,12 @@ public:
         auto *quantityTitle = new QLabel(QStringLiteral("按物料填写检验数量"), this);
         quantityTitle->setStyleSheet(QStringLiteral("font-weight:600;"));
         root->addWidget(quantityTitle);
-        m_results = new QTableWidget(0, 7, this);
+        m_results = new QTableWidget(0, 8, this);
         m_results->setHorizontalHeaderLabels({
             QStringLiteral("序号"), QStringLiteral("物料"), QStringLiteral("规格型号"),
             QStringLiteral("批号"), QStringLiteral("本次检验数量"),
-            QStringLiteral("合格数量"), QStringLiteral("不合格数量")});
+            QStringLiteral("合格数量"), QStringLiteral("返修数量"), QStringLiteral("退款数量")});
+        m_results->setEditTriggers(QAbstractItemView::NoEditTriggers);
         m_results->verticalHeader()->hide();
         m_results->setSelectionBehavior(QAbstractItemView::SelectRows);
         m_results->horizontalHeader()->setStretchLastSection(false);
@@ -620,11 +618,12 @@ public:
         m_results->setColumnWidth(2, 180);
         m_results->setColumnWidth(3, 120);
         m_results->setColumnWidth(4, 110);
-        m_results->setColumnWidth(5, 150);
-        m_results->setColumnWidth(6, 150);
+        for (int column = 5; column < 8; ++column) m_results->setColumnWidth(column, 118);
         root->addWidget(m_results, 1);
         auto *hint = new QLabel(
-            QStringLiteral("当前窗口只保存本次检验。每行合格数量与不合格数量之和必须等于本次检验数量；本次记录会独立保留，不会覆盖以前的检验表。存在合格数量时必须上传本次检验附件。"), this);
+            dispositionOnly
+                ? QStringLiteral("请将上次检验的不合格数量分到返修和退款两栏。保存后更新原记录，返修数量继续待复检。")
+                : QStringLiteral("每行合格、返修和退款数量之和须等于本次检验数量。返修部分继续待复检，退款部分结束送检。有合格品时请附检验报告。"), this);
         hint->setWordWrap(true);
         hint->setObjectName(QStringLiteral("mutedText"));
         root->addWidget(hint);
@@ -666,7 +665,8 @@ public:
             m_inspector->setText(record.inspectorName);
             m_conclusion->setPlainText(record.conclusion);
             if (record.attachmentId > 0)
-                m_attachment->setText(QStringLiteral("本次检验已有附件；不选择新文件则保留"));
+                m_attachment->setText(dispositionOnly ? QStringLiteral("已有检验附件")
+                                                     : QStringLiteral("本次检验已有附件，可选择新文件替换"));
             displayLines = record.lines;
         } else {
             InspectionNotice notice;
@@ -677,42 +677,39 @@ public:
             for (InspectionNoticeLine line : std::as_const(notice.lines)) {
                 const bool inspected = line.qualifiedQuantity > 0.0000001
                     || line.unqualifiedQuantity > 0.0000001;
-                line.quantity = inspected ? line.unqualifiedQuantity : line.quantity;
+                line.quantity = inspected ? line.unqualifiedQuantity - line.refundQuantity : line.quantity;
                 if (line.quantity <= 0.0000001) continue;
                 line.qualifiedQuantity = line.quantity;
                 line.unqualifiedQuantity = 0.0;
+                line.refundQuantity = 0.0;
+                line.dispositionPending = false;
                 displayLines.append(line);
             }
         }
         for (const InspectionNoticeLine &line : std::as_const(displayLines)) {
-                const int row = m_results->rowCount();
-                m_results->insertRow(row);
-                auto *number = new QTableWidgetItem(QString::number(row + 1));
-                number->setData(Qt::UserRole, line.id);
-                m_results->setItem(row, 0, number);
-                m_results->setItem(row, 1, new QTableWidgetItem(
-                    QStringLiteral("%1 - %2").arg(line.materialCode, line.materialName)));
-                m_results->setItem(row, 2, new QTableWidgetItem(line.specification));
-                m_results->setItem(row, 3, new QTableWidgetItem(
-                    line.batchNumber));
-                m_results->setItem(row, 4, new QTableWidgetItem(
-                    QString::number(line.quantity, 'g', 12)));
-                auto *qualified = quantitySpin(line.quantity, 0.0);
-                auto *unqualified = quantitySpin(line.quantity, 0.0);
-                qualified->setValue(line.qualifiedQuantity);
-                unqualified->setValue(line.unqualifiedQuantity);
-                m_results->setCellWidget(row, 5, qualified);
-                m_results->setCellWidget(row, 6, unqualified);
-                connect(qualified, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-                        [unqualified, total = line.quantity](double value) {
-                    QSignalBlocker blocker(unqualified);
-                    unqualified->setValue(qMax(0.0, total - value));
-                });
-                connect(unqualified, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-                        [qualified, total = line.quantity](double value) {
-                    QSignalBlocker blocker(qualified);
-                    qualified->setValue(qMax(0.0, total - value));
-                });
+            const int row = m_results->rowCount();
+            m_results->insertRow(row);
+            auto *number = new QTableWidgetItem(QString::number(line.lineNumber));
+            number->setData(Qt::UserRole, line.id);
+            m_results->setItem(row, 0, number);
+            m_results->setItem(row, 1, new QTableWidgetItem(
+                QStringLiteral("%1 - %2").arg(line.materialCode, line.materialName)));
+            m_results->setItem(row, 2, new QTableWidgetItem(line.specification));
+            m_results->setItem(row, 3, new QTableWidgetItem(line.batchNumber));
+            auto *total = new QTableWidgetItem(quantityText(line.quantity));
+            total->setData(Qt::UserRole, line.quantity);
+            m_results->setItem(row, 4, total);
+            auto *qualified = quantitySpin(line.quantity, 0.0);
+            qualified->setValue(line.qualifiedQuantity);
+            qualified->setReadOnly(dispositionOnly);
+            const double maximum = dispositionOnly ? line.unqualifiedQuantity : line.quantity;
+            auto *repair = quantitySpin(maximum, 0.0);
+            auto *refund = quantitySpin(maximum, 0.0);
+            repair->setValue(line.dispositionPending ? 0.0 : line.unqualifiedQuantity - line.refundQuantity);
+            refund->setValue(line.refundQuantity);
+            m_results->setCellWidget(row, 5, qualified);
+            m_results->setCellWidget(row, 6, repair);
+            m_results->setCellWidget(row, 7, refund);
         }
     }
 
@@ -740,12 +737,21 @@ private:
         value.attachmentData = m_data;
         for (int row = 0; row < m_results->rowCount(); ++row) {
             auto *qualified = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(row, 5));
-            auto *unqualified = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(row, 6));
-            if (!m_results->item(row, 0) || !qualified || !unqualified) continue;
+            auto *repair = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(row, 6));
+            auto *refund = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(row, 7));
             InspectionNoticeLineResult line;
             line.itemId = m_results->item(row, 0)->data(Qt::UserRole).toLongLong();
             line.qualifiedQuantity = qualified->value();
-            line.unqualifiedQuantity = unqualified->value();
+            line.refundQuantity = refund->value();
+            line.unqualifiedQuantity = repair->value() + line.refundQuantity;
+            const double total = m_results->item(row, 4)->data(Qt::UserRole).toDouble();
+            if (std::abs(line.qualifiedQuantity + line.unqualifiedQuantity - total) > 0.0000001) {
+                QMessageBox::warning(this, QStringLiteral("请核对检验数量"),
+                    QStringLiteral("第 %1 行的合格、返修和退款数量之和须等于 %2。")
+                        .arg(m_results->item(row, 0)->text(), quantityText(total)));
+                repair->setFocus();
+                return;
+            }
             value.lines.append(line);
         }
         InspectionService service(m_database, m_session.userId);
@@ -807,6 +813,8 @@ InspectionPage::InspectionPage(QSqlDatabase database, Session session, QWidget *
     pendingToolbar->addStretch();
     m_editPendingButton = new QPushButton(QStringLiteral("修改通知单"), panel);
     m_recordResultButton = new QPushButton(QStringLiteral("录入本次检验结果"), panel);
+    auto *processFailed = new QPushButton(QStringLiteral("处理上次不合格"), panel);
+    processFailed->setToolTip(QStringLiteral("在上次检验记录中登记返修、退款数量"));
     auto *openPendingNotice = new QPushButton(QStringLiteral("打开通知单Excel"), panel);
     auto *cancelPendingNotice = new QPushButton(QStringLiteral("撤销通知单"), panel);
     cancelPendingNotice->setProperty("danger", true);
@@ -814,6 +822,7 @@ InspectionPage::InspectionPage(QSqlDatabase database, Session session, QWidget *
     openPendingNotice->setVisible(false);
     pendingToolbar->addWidget(m_editPendingButton);
     pendingToolbar->addWidget(m_recordResultButton);
+    pendingToolbar->addWidget(processFailed);
     pendingToolbar->addWidget(openPendingNotice);
     pendingToolbar->addWidget(cancelPendingNotice);
     pendingToolbar->addWidget(fullScreenPending);
@@ -824,7 +833,7 @@ InspectionPage::InspectionPage(QSqlDatabase database, Session session, QWidget *
         QStringLiteral("序号"), QStringLiteral("通知单号"), QStringLiteral("通知日期"),
         QStringLiteral("到货日期"), QStringLiteral("委托人员"), QStringLiteral("通知单位"),
         QStringLiteral("供应商"), QStringLiteral("明细数"), QStringLiteral("送检数量"),
-        QStringLiteral("合格数量"), QStringLiteral("不合格数量"), QStringLiteral("检验进度")});
+        QStringLiteral("合格数量"), QStringLiteral("退款数量"), QStringLiteral("检验进度")});
     m_pendingTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_pendingTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_pendingTable->horizontalHeader()->setStretchLastSection(true);
@@ -867,6 +876,7 @@ InspectionPage::InspectionPage(QSqlDatabase database, Session session, QWidget *
     connect(m_searchEdit, &QLineEdit::returnPressed, this, &InspectionPage::refreshNotices);
     connect(m_editPendingButton, &QPushButton::clicked, this, &InspectionPage::editPendingNotice);
     connect(m_recordResultButton, &QPushButton::clicked, this, &InspectionPage::recordInspectionResult);
+    connect(processFailed, &QPushButton::clicked, this, &InspectionPage::editPendingDisposition);
     connect(m_viewHistoryButton, &QPushButton::clicked, this, &InspectionPage::viewHistoryNotice);
     connect(historyResult, &QPushButton::clicked, this, &InspectionPage::editHistoryResult);
     connect(cancelPendingNotice, &QPushButton::clicked, this,
@@ -954,6 +964,7 @@ InspectionPage::InspectionPage(QSqlDatabase database, Session session, QWidget *
             [this] { refreshNotices(); }, {
                 {QStringLiteral("修改通知单"), [this] { editPendingNotice(); }},
                 {QStringLiteral("录入本次检验结果"), [this] { recordInspectionResult(); }},
+                {QStringLiteral("处理上次不合格"), [this] { editPendingDisposition(); }},
                 {QStringLiteral("撤销通知单"), [this] { cancelSelectedNotice(m_pendingTable); }, true},
                 {QStringLiteral("打开通知单Excel"), [this, openNoticeFile] { openNoticeFile(m_pendingTable, true); }}
             });
@@ -1044,12 +1055,37 @@ void InspectionPage::recordInspectionResult()
         QMessageBox::information(activeDialogParent(), QStringLiteral("请选择通知单"), QStringLiteral("请先选择一条在检通知单。"));
         return;
     }
-    ResultDialog dialog(m_database, m_session, id, 0, activeDialogParent());
-    dialog.exec();
-    if (dialog.saved()) {
-        refreshNotices();
-        emit inspectionChanged();
+    openResult(id, 0);
+}
+
+void InspectionPage::editPendingDisposition()
+{
+    const qlonglong noticeId = selectedNoticeId(m_pendingTable);
+    if (noticeId <= 0) {
+        QMessageBox::information(activeDialogParent(), QStringLiteral("请选择通知单"),
+                                 QStringLiteral("请先选择一条在检通知单。"));
+        return;
     }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT r.id FROM inspection_results r JOIN inspection_notices n ON n.id=r.notice_id "
+        "WHERE n.id=? AND n.status='PENDING' AND EXISTS (SELECT 1 FROM inspection_notice_items i "
+        "WHERE i.notice_id=n.id AND i.unqualified_quantity-i.refund_quantity>0.0000001) "
+        "ORDER BY r.sequence_no DESC LIMIT 1"));
+    query.addBindValue(noticeId);
+    if (!query.exec()) {
+        QMessageBox::warning(activeDialogParent(), QStringLiteral("读取上次检验失败"),
+                             query.lastError().text());
+        return;
+    }
+    if (!query.next()) {
+        QMessageBox::information(activeDialogParent(), QStringLiteral("没有待处理的不合格品"),
+                                 QStringLiteral("该通知单没有待处理的不合格数量。"));
+        return;
+    }
+    const qlonglong resultId = query.value(0).toLongLong();
+    query.finish();
+    openResult(noticeId, resultId, true);
 }
 
 void InspectionPage::editHistoryResult()
@@ -1061,7 +1097,12 @@ void InspectionPage::editHistoryResult()
                                  QStringLiteral("请先选择一次具体的检验记录。"));
         return;
     }
-    ResultDialog dialog(m_database, m_session, noticeId, resultId, activeDialogParent());
+    openResult(noticeId, resultId);
+}
+
+void InspectionPage::openResult(qlonglong noticeId, qlonglong resultId, bool dispositionOnly)
+{
+    ResultDialog dialog(m_database, m_session, noticeId, resultId, activeDialogParent(), dispositionOnly);
     dialog.exec();
     if (dialog.saved()) {
         refreshNotices();
@@ -1166,46 +1207,35 @@ void InspectionPage::cancelSelectedNotice(QTableWidget *table)
     QMessageBox::information(activeDialogParent(), QStringLiteral("撤销完成"), message);
 }
 
-void InspectionPage::populateTable(QTableWidget *table, const QStringList &statuses)
+void InspectionPage::populatePendingTable()
 {
+    QTableWidget *table = m_pendingTable;
     table->setRowCount(0);
     InspectionService service(m_database, m_session.userId);
     QList<InspectionNotice> notices;
     QString error;
     const QString keyword = table->property("tableFullScreenActive").toBool() ? QString() : m_searchEdit->text();
-    if (!service.listNotices(statuses, keyword, &notices, &error)) {
+    if (!service.listNotices({QStringLiteral("PENDING")}, keyword, &notices, &error)) {
         QMessageBox::warning(activeDialogParent(), QStringLiteral("查询送检通知失败"), error);
         return;
     }
-    const bool pending = table == m_pendingTable;
-    for (int index = 0; index < notices.size(); ++index) {
-        const InspectionNotice &notice = notices.at(index);
-        if (!pending && notice.status == QStringLiteral("PENDING")
-            && notice.inspectionResult == QStringLiteral("PENDING")
-            && !notice.inspectionDate.isValid()) {
-            continue;
-        }
+    for (const InspectionNotice &notice : std::as_const(notices)) {
         const int row = table->rowCount();
         table->insertRow(row);
-        QStringList values;
-        if (pending) {
-            values = {QString::number(row + 1), notice.inspectionNumber,
-                      notice.notificationDate.toString(Qt::ISODate),
-                      notice.arrivalDate.toString(Qt::ISODate), notice.entrustedBy,
-                      notice.notificationDepartment, notice.supplier,
-                      QString::number(notice.lineCount), quantityText(notice.totalQuantity),
-                      quantityText(notice.qualifiedQuantity),
-                      quantityText(notice.unqualifiedQuantity),
-                      notice.inspectionResult == QStringLiteral("PENDING")
-                          ? statusText(notice.status) : inspectionResultText(notice)};
-        } else {
-            values = {QString::number(row + 1), notice.inspectionNumber,
-                      notice.notificationDate.toString(Qt::ISODate), notice.purchaseOrderNumber,
-                      notice.supplier, notice.inspectionDate.toString(Qt::ISODate),
-                      notice.inspectorName, inspectionResultText(notice),
-                      notice.linkedDocumentId > 0 ? QString::number(notice.linkedDocumentId) : QString(),
-                      QString::number(notice.lineCount)};
-        }
+        const double uninspected = notice.totalQuantity - notice.qualifiedQuantity - notice.unqualifiedQuantity;
+        const double openFailures = notice.unqualifiedQuantity - notice.refundQuantity;
+        QStringList progress;
+        if (uninspected > 0.0000001)
+            progress << QStringLiteral("待初检 %1").arg(quantityText(uninspected));
+        if (openFailures > 0.0000001)
+            progress << QStringLiteral("待复检 %1").arg(quantityText(openFailures));
+        const QStringList values = {
+            QString::number(row + 1), notice.inspectionNumber,
+            notice.notificationDate.toString(Qt::ISODate), notice.arrivalDate.toString(Qt::ISODate),
+            notice.entrustedBy, notice.notificationDepartment, notice.supplier,
+            QString::number(notice.lineCount), quantityText(notice.totalQuantity),
+            quantityText(notice.qualifiedQuantity), quantityText(notice.refundQuantity),
+            progress.join(QStringLiteral("，"))};
         for (int column = 0; column < values.size(); ++column) {
             auto *item = new QTableWidgetItem(values.at(column));
             item->setData(Qt::UserRole, notice.id);
@@ -1237,9 +1267,7 @@ void InspectionPage::populateResultHistory()
             record.notificationDate.toString(Qt::ISODate), record.purchaseOrderNumber,
             record.supplier, record.inspectionDate.toString(Qt::ISODate),
             record.inspectorName,
-            QStringLiteral("合格%1个 不合格%2个")
-                .arg(quantityText(record.qualifiedQuantity),
-                     quantityText(record.unqualifiedQuantity)),
+            inspectionResultText(record),
             record.conclusion, QString::number(record.lineCount)};
         for (int column = 0; column < values.size(); ++column) {
             auto *item = new QTableWidgetItem(values.at(column));
@@ -1254,6 +1282,6 @@ void InspectionPage::populateResultHistory()
 
 void InspectionPage::refreshNotices()
 {
-    populateTable(m_pendingTable, {QStringLiteral("PENDING")});
+    populatePendingTable();
     populateResultHistory();
 }

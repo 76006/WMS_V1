@@ -1,6 +1,7 @@
 #include "network/RemoteBackend.h"
 #include "network/BusinessWire.h"
 #include "services/InventoryService.h"
+#include "services/InspectionStatus.h"
 #include "services/InventoryLedgerTime.h"
 #include "services/ProductionTask.h"
 
@@ -16,7 +17,10 @@
 #include <QSqlQuery>
 #include <QVariant>
 
+#include <algorithm>
 #include <cmath>
+#include <optional>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -35,12 +39,13 @@ QString normalized(const QString &value)
 
 QString revisedLedgerTime(QString value, const QDate &oldDate, const QDate &newDate)
 {
+    if (oldDate == newDate) return value;
     // SQLite 的空格分隔时间和 Qt 的 ISO 时间都按同一种精度解析、保存。
     if (value.size() > 10 && value.at(10) == QLatin1Char(' ')) value[10] = QLatin1Char('T');
     QDateTime time = QDateTime::fromString(value, Qt::ISODateWithMs);
     if (!time.isValid()) time = QDateTime::currentDateTime();
     time = time.toLocalTime();
-    if (oldDate != newDate) time.setDate(newDate);
+    time.setDate(newDate);
     return time.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
 }
 
@@ -237,13 +242,8 @@ bool rebuildInspectionNoticeUsage(QSqlDatabase database, qlonglong noticeId,
         "UPDATE inspection_notices SET linked_document_id=(SELECT MIN(q.document_id) "
         "FROM inbound_inspection_details q JOIN business_documents d ON d.id=q.document_id "
         "WHERE q.inspection_notice_id=inspection_notices.id "
-        "AND d.status NOT IN ('DRAFT','REVERSED')),status=CASE "
-        "WHEN inspection_result='PENDING' THEN 'PENDING' "
-        "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
-        "AND i.unqualified_quantity>0.0000001) THEN 'PENDING' "
-        "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
-        "AND i.qualified_quantity-i.inbound_quantity>0.0000001) THEN 'QUALIFIED' "
-        "ELSE 'USED' END,updated_by=?,updated_at=? WHERE id=? AND status<>'CANCELLED'"));
+        "AND d.status NOT IN ('DRAFT','REVERSED')),status=%1,"
+        "updated_by=?,updated_at=? WHERE id=? AND status<>'CANCELLED'").arg(inspectionNoticeStatusSql()));
     updateNotice.addBindValue(operatorId);
     updateNotice.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
     updateNotice.addBindValue(noticeId);
@@ -255,109 +255,117 @@ bool rebuildInspectionNoticeUsage(QSqlDatabase database, qlonglong noticeId,
     return true;
 }
 
-bool rebuildBalances(QSqlDatabase database, QString *errorMessage)
+using StockKey = std::tuple<qlonglong, qlonglong, qlonglong, QString>;
+using LedgerPosition = std::pair<QString, qlonglong>;
+
+struct RecordedMovement {
+    double before;
+    double after;
+    double net;
+};
+
+struct MovementChange {
+    std::optional<RecordedMovement> original;
+    std::optional<double> revisedNet;
+    QString documentNumber;
+    bool fromEditedDocument = true;
+};
+
+using StockRevisions = QMap<StockKey, QMap<LedgerPosition, MovementChange>>;
+
+void bindStockKey(QSqlQuery &query, const StockKey &key)
 {
-    struct Key {
-        qlonglong materialId = 0;
-        qlonglong warehouseId = 0;
-        qlonglong locationId = 0;
-        QString batchNo;
-    };
-    QList<Key> knownKeys;
-    QSqlQuery old(database);
-    if (!old.exec(QStringLiteral(
-            "SELECT material_id,warehouse_id,location_id,batch_no FROM stock_balances"))) {
-        setError(errorMessage, QStringLiteral("读取现有库存键失败：%1").arg(old.lastError().text()));
-        return false;
-    }
-    while (old.next()) {
-        knownKeys.append({old.value(0).toLongLong(), old.value(1).toLongLong(),
-                          old.value(2).toLongLong(), old.value(3).toString()});
-    }
-    QSqlQuery clear(database);
-    if (!clear.exec(QStringLiteral("DELETE FROM stock_balances"))) {
-        setError(errorMessage, QStringLiteral("准备重算库存失败：%1").arg(clear.lastError().text()));
-        return false;
-    }
-    QSqlQuery zero(database);
-    zero.prepare(QStringLiteral(
-        "INSERT OR IGNORE INTO stock_balances(material_id,warehouse_id,location_id,batch_no,quantity) "
-        "VALUES(?,?,?,?,0)"));
-    for (const Key &key : std::as_const(knownKeys)) {
-        zero.bindValue(0, key.materialId);
-        zero.bindValue(1, key.warehouseId);
-        zero.bindValue(2, key.locationId);
-        zero.bindValue(3, normalized(key.batchNo));
-        if (!zero.exec()) {
-            setError(errorMessage, QStringLiteral("恢复零库存物料失败：%1").arg(zero.lastError().text()));
-            return false;
-        }
-    }
+    const auto &[material, warehouse, location, batch] = key;
+    query.bindValue(0, material);
+    query.bindValue(1, warehouse);
+    query.bindValue(2, location);
+    query.bindValue(3, batch);
+}
 
-    QMap<QString, double> balances;
-    QSqlQuery ledger(database);
-    if (!ledger.exec(QStringLiteral(
-            "SELECT id,material_id,warehouse_id,location_id,batch_no,quantity_in,quantity_out "
-            "FROM inventory_ledger ORDER BY %1,id")
-                         .arg(ledgerTimeOrder(QStringLiteral("occurred_at"))))) {
-        setError(errorMessage, QStringLiteral("读取库存流水失败：%1").arg(ledger.lastError().text()));
-        return false;
-    }
-    QSqlQuery updateLedger(database);
-    updateLedger.prepare(QStringLiteral(
-        "UPDATE inventory_ledger SET quantity_before=?,quantity_after=? WHERE id=?"));
-    while (ledger.next()) {
-        const QString key = QStringLiteral("%1\x1f%2\x1f%3\x1f%4")
-                                .arg(ledger.value(1).toLongLong())
-                                .arg(ledger.value(2).toLongLong())
-                                .arg(ledger.value(3).toLongLong())
-                                .arg(ledger.value(4).toString());
-        const double before = balances.value(key, 0.0);
-        double after = before + ledger.value(5).toDouble() - ledger.value(6).toDouble();
-        if (after < -QuantityTolerance) {
-            setError(errorMessage,
-                     QStringLiteral("修改后的历史流水会导致负库存（流水ID %1，差额 %2）。")
-                         .arg(ledger.value(0).toLongLong()).arg(after, 0, 'g', 12));
-            return false;
-        }
-        if (std::abs(after) < QuantityTolerance) after = 0.0;
-        balances.insert(key, after);
-        updateLedger.bindValue(0, before);
-        updateLedger.bindValue(1, after);
-        updateLedger.bindValue(2, ledger.value(0));
-        if (!updateLedger.exec()) {
-            setError(errorMessage, QStringLiteral("回写库存流水余额失败：%1")
-                                       .arg(updateLedger.lastError().text()));
-            return false;
-        }
-    }
-
-    QSqlQuery aggregate(database);
-    if (!aggregate.exec(QStringLiteral(
-            "SELECT material_id,warehouse_id,location_id,batch_no,"
-            "SUM(quantity_in-quantity_out) FROM inventory_ledger "
-            "GROUP BY material_id,warehouse_id,location_id,batch_no"))) {
-        setError(errorMessage, QStringLiteral("汇总库存失败：%1").arg(aggregate.lastError().text()));
-        return false;
-    }
-    QSqlQuery upsert(database);
-    upsert.prepare(QStringLiteral(
+bool reviseBalances(QSqlDatabase database, qlonglong documentId, StockRevisions &changes,
+                    QString *errorMessage)
+{
+    const QString whereKey = QStringLiteral("material_id=? AND warehouse_id=? AND location_id=? AND batch_no=?");
+    QSqlQuery balance(database), ledger(database), update(database), save(database);
+    balance.prepare(QStringLiteral("SELECT quantity FROM stock_balances WHERE ") + whereKey);
+    ledger.prepare(QStringLiteral(
+        "SELECT l.id,%1,l.document_id,l.quantity_before,l.quantity_after,l.quantity_in-l.quantity_out,"
+        "d.document_no FROM inventory_ledger l LEFT JOIN business_documents d ON d.id=l.document_id WHERE ")
+        .arg(ledgerTimeOrder(QStringLiteral("l.occurred_at"))) + whereKey);
+    update.prepare(QStringLiteral("UPDATE inventory_ledger SET quantity_before=?,quantity_after=? WHERE id=?"));
+    save.prepare(QStringLiteral(
         "INSERT INTO stock_balances(material_id,warehouse_id,location_id,batch_no,quantity,updated_at) "
         "VALUES(?,?,?,?,?,?) ON CONFLICT(material_id,warehouse_id,location_id,batch_no) "
         "DO UPDATE SET quantity=excluded.quantity,updated_at=excluded.updated_at"));
     const QString now = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
-    while (aggregate.next()) {
-        double quantity = aggregate.value(4).toDouble();
-        if (quantity < -QuantityTolerance) {
-            setError(errorMessage, QStringLiteral("修改后的库存汇总出现负数。"));
+    for (auto key = changes.begin(); key != changes.end(); ++key) {
+        bindStockKey(balance, key.key());
+        bindStockKey(ledger, key.key());
+        if (!balance.exec() || !ledger.exec()) {
+            setError(errorMessage, QStringLiteral("读取待修改库存失败：%1 %2")
+                                       .arg(balance.lastError().text(), ledger.lastError().text()));
             return false;
         }
-        if (std::abs(quantity) < QuantityTolerance) quantity = 0.0;
-        for (int index = 0; index < 4; ++index) upsert.bindValue(index, aggregate.value(index));
-        upsert.bindValue(4, quantity);
-        upsert.bindValue(5, now);
-        if (!upsert.exec()) {
-            setError(errorMessage, QStringLiteral("保存重算库存失败：%1").arg(upsert.lastError().text()));
+        const bool hasBalance = balance.next();
+        const double onHand = hasBalance ? balance.value(0).toDouble() : 0.0;
+        auto &timeline = key.value();
+        while (ledger.next()) {
+            auto &entry = timeline[{ledger.value(1).toString(), ledger.value(0).toLongLong()}];
+            entry.revisedNet = ledger.value(5).toDouble();
+            entry.documentNumber = ledger.value(6).toString();
+            entry.fromEditedDocument = ledger.value(2).toLongLong() == documentId;
+            if (!entry.fromEditedDocument) {
+                entry.original = RecordedMovement{ledger.value(3).toDouble(), ledger.value(4).toDouble(), *entry.revisedNet};
+            }
+        }
+        // Imported inventory can predate the first recorded movement.
+        double previousOriginal = onHand;
+        for (const auto &entry : std::as_const(timeline)) {
+            if (entry.original) {
+                previousOriginal = entry.original->before;
+                break;
+            }
+        }
+        const auto &batch = std::get<3>(key.key());
+        const QString batchLabel = batch.isEmpty() ? QStringLiteral("（无批次）") : batch;
+        double delta = 0.0;
+        for (auto row = timeline.cbegin(); row != timeline.cend(); ++row) {
+            const auto &entry = row.value();
+            // Shift subsequent recorded balances by the change so far, preserving carried stock.
+            const double originalBefore = entry.original ? entry.original->before : previousOriginal;
+            const double before = originalBefore + delta;
+            const double after = entry.fromEditedDocument ? before + entry.revisedNet.value_or(0.0)
+                                                         : entry.original->after + delta;
+            if (entry.original) previousOriginal = entry.original->after;
+            if (entry.revisedNet && (entry.fromEditedDocument || std::abs(delta) > QuantityTolerance)) {
+                if (std::min(before, after) < -QuantityTolerance) {
+                    setError(errorMessage, QStringLiteral("修改后，单据 %1 的批次 %2 库存不足，还差 %3（流水ID %4）。")
+                        .arg(entry.documentNumber, batchLabel).arg(-std::min(before, after), 0, 'g', 12)
+                        .arg(row.key().second));
+                    return false;
+                }
+                update.bindValue(0, std::max(0.0, before));
+                update.bindValue(1, std::max(0.0, after));
+                update.bindValue(2, row.key().second);
+                if (!update.exec()) {
+                    setError(errorMessage, QStringLiteral("回写库存流水余额失败：%1").arg(update.lastError().text()));
+                    return false;
+                }
+            }
+            delta += entry.revisedNet.value_or(0.0) - (entry.original ? entry.original->net : 0.0);
+        }
+        const double revised = (hasBalance ? onHand : previousOriginal) + delta;
+        if (revised < -QuantityTolerance) {
+            setError(errorMessage, QStringLiteral("修改后，批次 %1 当前库存还差 %2。")
+                .arg(batchLabel).arg(-revised, 0, 'g', 12));
+            return false;
+        }
+        if (hasBalance && std::abs(delta) <= QuantityTolerance) continue;
+        bindStockKey(save, key.key());
+        save.bindValue(4, std::max(0.0, revised));
+        save.bindValue(5, now);
+        if (!save.exec()) {
+            setError(errorMessage, QStringLiteral("保存修改后的库存失败：%1").arg(save.lastError().text()));
             return false;
         }
     }
@@ -381,6 +389,7 @@ bool rebuildSerialStates(QSqlDatabase database,
     }
     struct State {
         bool inStock = false;
+        qlonglong outstandingLoanId = 0;
         qlonglong materialId = 0;
         qlonglong warehouseId = 0;
         qlonglong locationId = 0;
@@ -398,7 +407,8 @@ bool rebuildSerialStates(QSqlDatabase database,
             "l.location_id,l.quantity_in,l.quantity_out,l.document_id,l.business_type,"
             "COALESCE(sd.document_type,''),COALESCE(sd.stock_direction,''),l.occurred_at,"
             "CASE WHEN l.business_type IN ('SCLL','CPRK') AND d.production_run_id IS NOT NULL THEN pr.batch_no "
-            "WHEN l.quantity_in>0 AND l.business_type NOT IN ('DB-IN','CX-DB-IN','CX','SCTL') THEN '' END "
+            "WHEN l.quantity_in>0 AND l.business_type NOT IN ('DB-IN','CX-DB-IN','CX','SCTL','MATERIAL_LOAN_RETURN') THEN '' END, "
+            "d.source_document_id "
             "FROM inventory_ledger_serials x JOIN serial_numbers sn ON sn.id=x.serial_id "
             "JOIN inventory_ledger l ON l.id=x.ledger_id "
             "JOIN business_documents d ON d.id=l.document_id "
@@ -423,11 +433,18 @@ bool rebuildSerialStates(QSqlDatabase database,
         State state = states.value(serialId);
         if (!event.value(14).isNull()) state.productionBatch = event.value(14).toString();
         if (event.value(7).toDouble() > QuantityTolerance) {
+            if (state.outstandingLoanId
+                && (event.value(10).toString() != QStringLiteral("MATERIAL_LOAN_RETURN")
+                    || event.value(15).toLongLong() != state.outstandingLoanId)) {
+                setError(errorMessage, QStringLiteral("SN %1 的借出记录只能由对应借料归还。").arg(serialNo));
+                return false;
+            }
             if (state.inStock) {
                 setError(errorMessage, QStringLiteral("SN %1 在修改后的流水中被重复入库。").arg(serialNo));
                 return false;
             }
             state.inStock = true;
+            state.outstandingLoanId = 0;
             state.status = QStringLiteral("IN_STOCK");
             state.materialId = ledgerMaterialId;
             state.batchNo = event.value(4).toString();
@@ -450,6 +467,8 @@ bool rebuildSerialStates(QSqlDatabase database,
                 && event.value(11).toString() != QStringLiteral("SCTL")
                 && event.value(12).toString() == QStringLiteral("IN");
             state.status = voided ? QStringLiteral("VOIDED") : QStringLiteral("OUTBOUND");
+            if (event.value(10).toString() == QStringLiteral("MATERIAL_LOAN_OUT"))
+                state.outstandingLoanId = event.value(9).toLongLong();
             state.warehouseId = 0;
             state.locationId = 0;
             state.outboundAt = event.value(13).toString();
@@ -699,8 +718,11 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
     }
 
     PostedDocumentEdit before;
-    if (!loadPostedDocument(document.documentId, &before, errorMessage)
-        || !beginImmediate(errorMessage)) return false;
+    if (!beginImmediate(errorMessage)) return false;
+    if (!loadPostedDocument(document.documentId, &before, errorMessage)) {
+        rollback();
+        return false;
+    }
     const auto fail = [this](QString *target, const QString &message) {
         setError(target, message);
         rollback();
@@ -721,6 +743,8 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
     exists.addBindValue(document.documentId);
     if (!exists.exec() || !exists.next())
         return fail(errorMessage, QStringLiteral("业务单据已不存在，请刷新后重试。"));
+    if (isLoanType(exists.value(1).toString()) || isLoanType(document.documentType))
+        return fail(errorMessage, QStringLiteral("借料和归还记录不支持修改或撤销。"));
     if (status == QStringLiteral("REVERSED")) {
         const QString currentStatus = exists.value(0).toString().trimmed().toUpper();
         const QString currentType = exists.value(1).toString().trimmed().toUpper();
@@ -828,6 +852,45 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
         retainedItems.insert(line.itemId, line);
     }
 
+    // Check the original stage while its posted items still exist. The first
+    // receipt can be the only record linking a named process to its material.
+    QSqlQuery stageLink(m_database);
+    stageLink.prepare(QStringLiteral("SELECT s.production_run_id,s.stage_key,p.product_material_id,p.planned_quantity "
+        "FROM production_document_stages s JOIN production_runs p ON p.id=s.production_run_id WHERE s.document_id=?"));
+    stageLink.addBindValue(document.documentId);
+    if (!stageLink.exec()) return fail(errorMessage, stageLink.lastError().text());
+    if (stageLink.next()) {
+        const auto runId = stageLink.value(0).toLongLong();
+        const auto key = stageLink.value(1).toString();
+        if (document.productionRunId != runId || document.documentType != before.documentType
+            || document.stockDirection != before.stockDirection)
+            return fail(errorMessage, QStringLiteral("此单关联生产阶段，不能改为其他任务或业务类型；可以修改本阶段的明细和数量。"));
+        ProductionTask task;
+        if (!ProductionTask::load(m_database, runId, stageLink.value(2).toLongLong(), task, errorMessage)) { rollback(); return false; }
+        if (document.documentType == QStringLiteral("CPRK")) {
+            if (!task.isReceiptStage(key) && !task.isLegacyReceiptStage(key))
+                return fail(errorMessage, QStringLiteral("此单关联的完工入库阶段无效。"));
+            qlonglong materialId = 0;
+            if (!task.receiptMaterial(m_database, runId, key, materialId, errorMessage)) { rollback(); return false; }
+            for (const auto &line : document.lines) {
+                if (line.materialId != materialId)
+                    return fail(errorMessage, QStringLiteral("修改后的物料与本阶段的入库档案不一致。"));
+                if (key != QStringLiteral("0") && line.batchNo.trimmed().isEmpty()
+                    && (!originalItems.contains(line.itemId) || !originalItems.value(line.itemId).batchNo.isEmpty()))
+                    return fail(errorMessage, QStringLiteral("请填写该组件的入库批次。"));
+            }
+        } else {
+            QList<ProductionDemand> demands;
+            if (!task.demand(ProductionIssueHistory{}, key, stageLink.value(3).toDouble(), demands, errorMessage)) { rollback(); return false; }
+            QSet<qlonglong> allowed;
+            for (const auto &demand : demands) allowed.insert(demand.materialId);
+            for (const auto &line : document.lines) {
+                if (!allowed.contains(line.materialId))
+                    return fail(errorMessage, QStringLiteral("修改后的物料不属于该生产阶段。"));
+            }
+        }
+    }
+
     struct DependentItemLink {
         qlonglong dependentItemId = 0;
         qlonglong sourceItemId = 0;
@@ -877,11 +940,15 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
     }
 
     QList<qlonglong> oldLedgerIds;
+    StockRevisions stockRevisions;
     struct OriginalLedger { qlonglong id; QString time; };
     QHash<qlonglong, QList<OriginalLedger>> originalLedgers;
     QList<qlonglong> affectedSerialIds;
     QSqlQuery ledgerIds(m_database);
-    ledgerIds.prepare(QStringLiteral("SELECT id,document_item_id,occurred_at FROM inventory_ledger WHERE document_id=? ORDER BY id"));
+    ledgerIds.prepare(QStringLiteral(
+        "SELECT id,document_item_id,occurred_at,material_id,warehouse_id,location_id,batch_no,"
+        "%1,quantity_before,quantity_after,quantity_in-quantity_out "
+        "FROM inventory_ledger WHERE document_id=? ORDER BY id").arg(ledgerTimeOrder(QStringLiteral("occurred_at"))));
     ledgerIds.addBindValue(document.documentId);
     if (!ledgerIds.exec())
         return fail(errorMessage, QStringLiteral("读取原库存流水失败：%1")
@@ -890,6 +957,10 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
         const qlonglong id = ledgerIds.value(0).toLongLong();
         oldLedgerIds.append(id);
         originalLedgers[ledgerIds.value(1).toLongLong()].append({id, ledgerIds.value(2).toString()});
+        const StockKey key{ledgerIds.value(3).toLongLong(), ledgerIds.value(4).toLongLong(),
+                           ledgerIds.value(5).toLongLong(), ledgerIds.value(6).toString()};
+        stockRevisions[key][{ledgerIds.value(7).toString(), id}].original =
+            RecordedMovement{ledgerIds.value(8).toDouble(), ledgerIds.value(9).toDouble(), ledgerIds.value(10).toDouble()};
     }
     QSqlQuery oldSerials(m_database);
     oldSerials.prepare(QStringLiteral(
@@ -1065,16 +1136,20 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
                                           .arg(inspection.lastError().text()));
     }
 
-    QSqlQuery insertItem(m_database);
-    insertItem.prepare(QStringLiteral(
+    const QString itemInsert = QStringLiteral(
         "INSERT INTO business_document_items(document_id,line_number,material_id,quantity,"
         "ordered_quantity,gift_quantity,batch_no,warehouse_id,location_id,target_warehouse_id,"
-        "target_location_id,source_item_id,notes,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
-    QSqlQuery insertLedger(m_database);
-    insertLedger.prepare(QStringLiteral(
+        "target_location_id,source_item_id,notes");
+    QSqlQuery newItem(m_database), existingItem(m_database);
+    newItem.prepare(itemInsert + QStringLiteral(") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"));
+    existingItem.prepare(itemInsert + QStringLiteral(",id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
+    const QString ledgerInsert = QStringLiteral(
         "INSERT INTO inventory_ledger(occurred_at,business_type,document_id,document_item_id,"
         "material_id,batch_no,quantity_in,quantity_out,quantity_before,quantity_after,"
-        "warehouse_id,location_id,operator_id,notes,id) VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?,?)"));
+        "warehouse_id,location_id,operator_id,notes");
+    QSqlQuery newLedger(m_database), existingLedger(m_database);
+    newLedger.prepare(ledgerInsert + QStringLiteral(") VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?)"));
+    existingLedger.prepare(ledgerInsert + QStringLiteral(",id) VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?,?)"));
     QSqlQuery findSerial(m_database);
     findSerial.prepare(QStringLiteral("SELECT id,material_id FROM serial_numbers WHERE serial_no=?"));
     QSqlQuery createSerial(m_database);
@@ -1086,6 +1161,7 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
         "INSERT INTO inventory_ledger_serials(ledger_id,serial_id) VALUES(?,?)"));
     for (int index = 0; index < document.lines.size(); ++index) {
         const PostedDocumentEditLine &line = document.lines.at(index);
+        QSqlQuery &insertItem = line.itemId > 0 ? existingItem : newItem;
         insertItem.bindValue(0, document.documentId);
         insertItem.bindValue(1, index + 1);
         insertItem.bindValue(2, line.materialId);
@@ -1099,7 +1175,7 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
         insertItem.bindValue(10, line.targetLocationId > 0 ? QVariant(line.targetLocationId) : QVariant());
         insertItem.bindValue(11, line.sourceItemId > 0 ? QVariant(line.sourceItemId) : QVariant());
         insertItem.bindValue(12, normalized(line.notes));
-        insertItem.bindValue(13, line.itemId > 0 ? QVariant(line.itemId) : QVariant());
+        if (line.itemId > 0) insertItem.bindValue(13, line.itemId);
         if (!insertItem.exec())
             return fail(errorMessage, QStringLiteral("保存第 %1 行明细失败：%2")
                                           .arg(index + 1).arg(insertItem.lastError().text()));
@@ -1127,12 +1203,14 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
         QList<qlonglong> ledgerIdsForLine;
         const QString lineDirection = direction == QStringLiteral("ADJUST")
             ? line.movementDirection.trimmed().toUpper() : direction;
+        QString ledgerError;
         const auto addLedger = [&](const QString &businessType, double quantityIn,
                                    double quantityOut, qlonglong warehouseId,
                                    qlonglong locationId) -> bool {
             const auto original = originalLedgers.value(line.itemId);
             const int position = ledgerIdsForLine.size();
             const bool reuse = position < original.size();
+            QSqlQuery &insertLedger = reuse ? existingLedger : newLedger;
             insertLedger.bindValue(0, reuse
                 ? revisedLedgerTime(original.at(position).time, before.documentDate, document.documentDate)
                 : occurredAt);
@@ -1147,9 +1225,13 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
             insertLedger.bindValue(9, locationId);
             insertLedger.bindValue(10, m_operatorId);
             insertLedger.bindValue(11, normalized(line.notes));
-            insertLedger.bindValue(12, reuse ? QVariant(original.at(position).id) : QVariant());
-            if (!insertLedger.exec()) return false;
-            ledgerIdsForLine.append(insertLedger.lastInsertId().toLongLong());
+            if (reuse) insertLedger.bindValue(12, original.at(position).id);
+            if (!insertLedger.exec()) {
+                ledgerError = insertLedger.lastError().text();
+                return false;
+            }
+            ledgerIdsForLine.append(reuse ? original.at(position).id : insertLedger.lastInsertId().toLongLong());
+            stockRevisions[{line.materialId, warehouseId, locationId, normalized(line.batchNo)}];
             return true;
         };
         if (status != QStringLiteral("DRAFT") && status != QStringLiteral("REVERSED")) {
@@ -1159,18 +1241,18 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
                     || !addLedger(QStringLiteral("DB-IN"), line.quantity, 0.0,
                                   line.targetWarehouseId, line.targetLocationId)) {
                     return fail(errorMessage, QStringLiteral("生成第 %1 行调拨流水失败：%2")
-                                              .arg(index + 1).arg(insertLedger.lastError().text()));
+                                              .arg(index + 1).arg(ledgerError));
                 }
             } else if (lineDirection == QStringLiteral("IN")) {
                 if (!addLedger(document.documentType.trimmed().toUpper(), line.quantity, 0.0,
                                line.warehouseId, line.locationId))
                     return fail(errorMessage, QStringLiteral("生成第 %1 行入库流水失败：%2")
-                                              .arg(index + 1).arg(insertLedger.lastError().text()));
+                                              .arg(index + 1).arg(ledgerError));
             } else if (lineDirection == QStringLiteral("OUT")) {
                 if (!addLedger(document.documentType.trimmed().toUpper(), 0.0, line.quantity,
                                line.warehouseId, line.locationId))
                     return fail(errorMessage, QStringLiteral("生成第 %1 行出库流水失败：%2")
-                                              .arg(index + 1).arg(insertLedger.lastError().text()));
+                                              .arg(index + 1).arg(ledgerError));
             } else {
                 return fail(errorMessage, QStringLiteral("第 %1 行库存效果必须为入库或出库。")
                                           .arg(index + 1));
@@ -1313,7 +1395,7 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
         }
     }
 
-    if (!rebuildBalances(m_database, errorMessage)
+    if (!reviseBalances(m_database, document.documentId, stockRevisions, errorMessage)
         || !rebuildSerialStates(m_database, affectedSerialIds, errorMessage)) {
         rollback();
         return false;
@@ -1329,30 +1411,6 @@ bool InventoryService::revisePostedDocument(const PostedDocumentEdit &document,
     }
     // Editing a reversal also changes the effective receipts of its source document.
     if (!refreshPurchaseSuppliers(errorMessage)) { rollback(); return false; }
-    QSqlQuery stageLink(m_database);
-    stageLink.prepare(QStringLiteral("SELECT s.production_run_id,s.stage_key,p.product_material_id,p.planned_quantity "
-        "FROM production_document_stages s JOIN production_runs p ON p.id=s.production_run_id WHERE s.document_id=?"));
-    stageLink.addBindValue(document.documentId);
-    if (!stageLink.exec()) return fail(errorMessage, stageLink.lastError().text());
-    if (stageLink.next()) {
-        const auto runId = stageLink.value(0).toLongLong();
-        const auto key = stageLink.value(1).toString();
-        if (document.productionRunId != runId || document.documentType != before.documentType
-            || document.stockDirection != before.stockDirection)
-            return fail(errorMessage, QStringLiteral("此单关联生产阶段，不能改为其他任务或业务类型；可以修改本阶段的明细和数量。"));
-        ProductionTask task;
-        if (!ProductionTask::load(m_database, runId, stageLink.value(2).toLongLong(), task, errorMessage)) { rollback(); return false; }
-        QList<ProductionDemand> demands;
-        if (document.documentType == QStringLiteral("SCLL")
-            && !task.demand(m_database, runId, key, stageLink.value(3).toDouble(), demands, errorMessage)) { rollback(); return false; }
-        if (document.documentType == QStringLiteral("CPRK") && !task.isReceiptStage(key))
-            return fail(errorMessage, QStringLiteral("此单关联的完工入库阶段无效。"));
-        for (const auto &line : document.lines) {
-            bool allowed = document.documentType == QStringLiteral("CPRK") && line.materialId == task.stage(key)->materialId;
-            if (document.documentType == QStringLiteral("SCLL")) for (const auto &d : demands) if (d.materialId == line.materialId) allowed = true;
-            if (!allowed) return fail(errorMessage, QStringLiteral("修改后的物料不属于该生产阶段。"));
-        }
-    }
     if (before.productionRunId > 0
         && !refreshProductionRunStatus(before.productionRunId, errorMessage)) {
         rollback();

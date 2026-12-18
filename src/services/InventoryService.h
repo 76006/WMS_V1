@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QDate>
+#include <QDateTime>
 #include <QList>
 #include <QMap>
 #include <QSqlDatabase>
@@ -31,6 +32,15 @@ struct StockMovementRequest
     bool secondaryDispatch = false;
     bool lossMarked = false;
     bool returnToStock = false;
+};
+
+struct MaterialLoanRequest : public StockMovementRequest
+{
+    QString department;
+    QString borrower;
+    QString reason;
+    QString submissionToken;
+    QDate dueDate;
 };
 
 struct InboundInspectionRequest
@@ -191,6 +201,7 @@ struct InitialInventoryLine
     double quantity = 0.0;
     QStringList serialNumbers;
     QString notes;
+    bool materialOnly = false;
 };
 
 struct InitialInventoryRequest
@@ -202,6 +213,7 @@ struct InitialInventoryRequest
     qlonglong warehouseId = 0;
     qlonglong locationId = 0;
     QList<InitialInventoryLine> lines;
+    QString quantityMode; // ADD 累加，SET 按表格数量；空值沿用旧版期初导入。
 };
 
 struct InventoryCountLine
@@ -233,6 +245,13 @@ class InventoryService
 {
 public:
     InventoryService(QSqlDatabase database, qlonglong operatorId);
+
+    bool postMaterialLoan(const MaterialLoanRequest &request, PostedDocument *postedDocument,
+                          QString *errorMessage = nullptr);
+    bool renewMaterialLoan(qlonglong loanId, int days, const QString &submissionToken,
+                           QString *errorMessage = nullptr);
+    bool returnMaterialLoan(qlonglong loanId, const QString &returner, const QDateTime &returnedAt,
+                            PostedDocument *postedDocument, QString *errorMessage = nullptr);
 
     bool postInbound(const StockMovementRequest &request,
                      PostedDocument *postedDocument,
@@ -313,6 +332,10 @@ private:
                       PostedDocument *postedDocument,
                       QString *errorMessage);
     bool beginImmediate(QString *errorMessage);
+    bool beginLoanTransaction(QString *errorMessage);
+    bool recordLoanMovement(const StockMovementRequest &movement, qlonglong sourceLoanId,
+                            PostedDocument *posted, QString *errorMessage);
+    static bool isLoanType(const QString &type);
     void rollback();
     bool commit(QString *errorMessage);
     MaterialRules materialRules(qlonglong materialId, QString *errorMessage) const;
@@ -358,7 +381,7 @@ private:
     qlonglong ensureProductionRun(const ProductionRunRequest &run, QString *errorMessage);
     bool saveProductionStage(qlonglong documentId, qlonglong runId,
                              const StockDocumentRequest &document, bool inbound,
-                             QString *errorMessage);
+                             QString *errorMessage, qlonglong *receiptMaterialId = nullptr);
     bool refreshProductionRunStatus(qlonglong productionRunId, QString *errorMessage);
     bool refreshPurchaseSuppliers(QString *errorMessage);
     bool savePurchaseSupplier(qlonglong itemId, qlonglong materialId,
@@ -406,6 +429,9 @@ private:
                                         PostedDocument *postedDocument,
                                         bool manageTransaction,
                                         QString *errorMessage);
+    bool recordInventoryCount(qlonglong documentId, const QString &number,
+                              const InventoryCountRequest &request, bool useCurrentBalance,
+                              QString *errorMessage);
 
     QSqlDatabase m_database;
     qlonglong m_operatorId = 0;

@@ -5,6 +5,41 @@ using namespace BusinessWire;
 QJsonObject dispatchBusinessRpc(QSqlDatabase db,qlonglong user,const QString &method,const QJsonObject &args)
 {
  QString error;
+ if(method=="InventoryService.postMaterialLoan") {
+  InventoryService service(db,user);
+  auto request=Codec<MaterialLoanRequest>::get(args.value("request"));
+  PostedDocument postedDocument{};
+  const auto rpcResult=service.postMaterialLoan(request,&postedDocument,&error);
+  if(!error.isEmpty()) return {{"error",error}};
+  if(!rpcResult) return {{"error",QStringLiteral("操作失败，事务已回滚。")}};
+  QJsonObject reply{{"result",Codec<bool>::put(rpcResult)}};
+  reply.insert("postedDocument",Codec<PostedDocument>::put(postedDocument));
+  return reply;
+ }
+ if(method=="InventoryService.renewMaterialLoan") {
+  InventoryService service(db,user);
+  auto loanId=Codec<qlonglong>::get(args.value("loanId"));
+  auto days=Codec<int>::get(args.value("days"));
+  auto submissionToken=Codec<QString>::get(args.value("submissionToken"));
+  const auto rpcResult=service.renewMaterialLoan(loanId,days,submissionToken,&error);
+  if(!error.isEmpty()) return {{"error",error}};
+  if(!rpcResult) return {{"error",QStringLiteral("操作失败，事务已回滚。")}};
+  QJsonObject reply{{"result",Codec<bool>::put(rpcResult)}};
+  return reply;
+ }
+ if(method=="InventoryService.returnMaterialLoan") {
+  InventoryService service(db,user);
+  auto loanId=Codec<qlonglong>::get(args.value("loanId"));
+  auto returner=Codec<QString>::get(args.value("returner"));
+  auto returnedAt=Codec<QDateTime>::get(args.value("returnedAt"));
+  PostedDocument postedDocument{};
+  const auto rpcResult=service.returnMaterialLoan(loanId,returner,returnedAt,&postedDocument,&error);
+  if(!error.isEmpty()) return {{"error",error}};
+  if(!rpcResult) return {{"error",QStringLiteral("操作失败，事务已回滚。")}};
+  QJsonObject reply{{"result",Codec<bool>::put(rpcResult)}};
+  reply.insert("postedDocument",Codec<PostedDocument>::put(postedDocument));
+  return reply;
+ }
  if(method=="InventoryService.postInbound") {
   InventoryService service(db,user);
   auto request=Codec<StockMovementRequest>::get(args.value("request"));
@@ -72,9 +107,11 @@ QJsonObject dispatchBusinessRpc(QSqlDatabase db,qlonglong user,const QString &me
   reply.insert("documentNumber",Codec<QString>::put(documentNumber));
   return reply;
  }
- if(method=="InventoryService.importInitialInventory") {
+ if(method=="InventoryService.importInitialInventory" || method=="InventoryService.importExcelInventory") {
   InventoryService service(db,user);
   auto request=Codec<InitialInventoryRequest>::get(args.value("request"));
+  if(method=="InventoryService.importExcelInventory" && request.quantityMode.isEmpty())
+    return {{"error",QStringLiteral("请选择库存数量处理方式。")}};
   PostedDocument postedDocument{};
   const auto rpcResult=service.importInitialInventory(request,&postedDocument,&error);
   if(!error.isEmpty()) return {{"error",error}};
@@ -427,13 +464,16 @@ QJsonObject dispatchBusinessRpc(QSqlDatabase db,qlonglong user,const QString &me
  return {{"error",QStringLiteral("未知业务接口")}};
 }
 QString businessPermission(const QString &method) {
+ if(method=="InventoryService.postMaterialLoan") return "POST_INVENTORY";
+ if(method=="InventoryService.renewMaterialLoan") return "POST_INVENTORY";
+ if(method=="InventoryService.returnMaterialLoan") return "POST_INVENTORY";
  if(method=="InventoryService.postInbound") return "POST_INVENTORY";
  if(method=="InventoryService.postOutbound") return "POST_INVENTORY";
  if(method=="InventoryService.postStockDocument") return "POST_INVENTORY";
  if(method=="InventoryService.loadPostedDocument") return "VIEW_INVENTORY";
  if(method=="InventoryService.revisePostedDocument") return "POST_INVENTORY";
  if(method=="InventoryService.reversePostedDocument") return "POST_INVENTORY";
- if(method=="InventoryService.importInitialInventory") return "POST_INVENTORY";
+ if(method=="InventoryService.importInitialInventory" || method=="InventoryService.importExcelInventory") return "POST_INVENTORY";
  if(method=="InventoryService.importInitialInventoryInCurrentTransaction") return "POST_INVENTORY";
  if(method=="InventoryService.postInventoryCount") return "POST_INVENTORY";
  if(method=="InventoryService.postTransfer") return "POST_INVENTORY";

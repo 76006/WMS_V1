@@ -35,11 +35,13 @@ private slots:
     void exportInventory();
 
 private:
+    void showPreview();
     QSqlDatabase m_database;
     Session m_session;
     QLineEdit *m_fileEdit = nullptr;
     QComboBox *m_warehouseCombo = nullptr;
     QComboBox *m_locationCombo = nullptr;
+    QComboBox *m_quantityMode = nullptr;
     QDateEdit *m_dateEdit = nullptr;
     QLineEdit *m_handlerEdit = nullptr;
     QLabel *m_summaryLabel = nullptr;

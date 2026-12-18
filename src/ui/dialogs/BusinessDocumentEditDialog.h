@@ -31,6 +31,7 @@ private slots:
 
 private:
     bool loadDocument();
+    bool isSemiFinishedReceipt() const;
     void addLine(const PostedDocumentEditLine &line);
     PostedDocumentEdit editedDocument(QString *errorMessage) const;
     QComboBox *materialCombo(qlonglong selectedMaterialId) const;
@@ -44,6 +45,8 @@ private:
     bool m_saved = false;
     bool m_fullScreen = false;
     PostedDocumentEdit m_original;
+    QString m_productionStageKey;
+    QString m_semiFinishedTypeText;
     QLineEdit *m_numberEdit = nullptr;
     QComboBox *m_typeCombo = nullptr;
     QComboBox *m_directionCombo = nullptr;

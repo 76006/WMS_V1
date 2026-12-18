@@ -18,6 +18,7 @@ private slots:
     void saveNumberRules();
     void clearBusinessData();
 private:
+    void editWebPermissions();
     QSqlDatabase m_database;
     Session m_session;
     QString m_databaseFilePath;

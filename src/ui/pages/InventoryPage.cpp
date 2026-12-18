@@ -197,7 +197,7 @@ void InventoryPage::refresh()
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
         "SELECT s.id, m.code, m.name, m.specification, c.name, m.unit, "
-        "w.name, l.code, s.batch_no, s.quantity, m.minimum_stock, "
+        "w.name, l.code, s.batch_no, s.quantity, s.loaned_quantity, s.total_quantity, m.minimum_stock, "
         "CASE WHEN total.total_quantity<=m.minimum_stock THEN '库存不足' ELSE '' END, "
         "(SELECT MAX(il.occurred_at) FROM inventory_ledger il WHERE il.material_id=m.id "
         " AND il.warehouse_id=s.warehouse_id AND il.location_id=s.location_id "
@@ -205,14 +205,14 @@ void InventoryPage::refresh()
         "(SELECT MAX(il.occurred_at) FROM inventory_ledger il WHERE il.material_id=m.id "
         " AND il.warehouse_id=s.warehouse_id AND il.location_id=s.location_id "
         " AND il.batch_no=s.batch_no AND il.quantity_out>0) "
-        "FROM stock_balances s "
+        "FROM stock_with_loans s "
         "JOIN materials m ON m.id=s.material_id "
         "LEFT JOIN material_categories c ON c.id=m.category_id "
         "JOIN warehouses w ON w.id=s.warehouse_id "
         "JOIN locations l ON l.id=s.location_id "
         "JOIN (SELECT material_id, SUM(quantity) total_quantity FROM stock_balances GROUP BY material_id) total "
         " ON total.material_id=m.id "
-        "WHERE m.is_active=1 AND s.quantity>0 "
+        "WHERE m.is_active=1 AND s.total_quantity>0 "
         "AND (? IS NULL OR m.category_id=?) AND (? IS NULL OR s.warehouse_id=?) "
         "AND (?=0 OR s.location_id=?) "
         "AND s.batch_no LIKE ? "
@@ -244,7 +244,8 @@ void InventoryPage::refresh()
         QStringLiteral("ID"), QStringLiteral("物料编码"), QStringLiteral("物料名称"),
         QStringLiteral("规格型号"), QStringLiteral("分类"), QStringLiteral("单位"),
         QStringLiteral("仓库"), QStringLiteral("库位"), QStringLiteral("批次"),
-        QStringLiteral("当前库存"), QStringLiteral("最低库存"), QStringLiteral("状态"),
+        QStringLiteral("在库可用"), QStringLiteral("借出未还"), QStringLiteral("库存合计"),
+        QStringLiteral("最低库存"), QStringLiteral("状态"),
         QStringLiteral("最近入库"), QStringLiteral("最近出库")
     };
     for (int column = 0; column < headers.size(); ++column) {

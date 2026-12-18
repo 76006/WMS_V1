@@ -19,7 +19,8 @@ enum class OfficeFormKind
     ProductionIssue,
     FinishedGoodsInbound,
     StockOutbound,
-    DeliveryConfirmation
+    DeliveryConfirmation,
+    SemiFinishedInbound
 };
 
 struct OfficeTemplateLine
@@ -39,6 +40,7 @@ struct OfficeTemplateLine
     double reworkQuantity = 0.0;
     double lossQuantity = 0.0;
     double returnQuantity = 0.0;
+    bool semiFinishedMaterial = false;
 };
 
 struct OfficeTemplateDocument
@@ -54,6 +56,9 @@ class OfficeTemplateService
 {
 public:
     static QString formTitle(OfficeFormKind kind);
+    static OfficeFormKind productionInboundKind(const QString &stageKey, bool allSemiFinished);
+    static OfficeFormKind productionInboundKind(const QString &stageKey,
+                                                const QList<OfficeTemplateLine> &lines);
     static QString templateFileName(OfficeFormKind kind);
     static QString outputFileName(const OfficeTemplateDocument &document);
     static QString archiveRootPath();

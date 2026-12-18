@@ -1,6 +1,7 @@
 #include "network/RemoteBackend.h"
 #include "network/BusinessWire.h"
 #include "services/InspectionService.h"
+#include "services/InspectionStatus.h"
 
 #include "core/SystemProfile.h"
 
@@ -28,6 +29,29 @@ QString textValue(const QString &value)
 {
     const QString trimmed = value.trimmed();
     return trimmed.isNull() ? QString::fromLatin1("", 0) : trimmed;
+}
+
+bool collectResultLines(const QList<InspectionNoticeLineResult> &lines,
+                        QMap<qlonglong, InspectionNoticeLineResult> &enteredLines,
+                        QString *errorMessage)
+{
+    for (const InspectionNoticeLineResult &line : lines) {
+        if (line.itemId <= 0 || !std::isfinite(line.qualifiedQuantity)
+            || !std::isfinite(line.unqualifiedQuantity)
+            || line.qualifiedQuantity < -QuantityTolerance
+            || line.unqualifiedQuantity < -QuantityTolerance
+            || enteredLines.contains(line.itemId)) {
+            setError(errorMessage, QStringLiteral("检验明细包含无效或重复的合格/不合格数量。"));
+            return false;
+        }
+        if (!std::isfinite(line.refundQuantity) || line.refundQuantity < 0.0
+            || line.refundQuantity > qMax(0.0, line.unqualifiedQuantity)) {
+            setError(errorMessage, QStringLiteral("退款数量必须在零和本次不合格数量之间。"));
+            return false;
+        }
+        enteredLines.insert(line.itemId, line);
+    }
+    return true;
 }
 
 bool allowedUrgency(const QString &urgency)
@@ -80,6 +104,7 @@ void readNoticeColumns(const QSqlQuery &query, InspectionNotice *notice)
     notice->qualifiedQuantity = query.value(26).toDouble();
     notice->unqualifiedQuantity = query.value(27).toDouble();
     notice->inboundQuantity = query.value(28).toDouble();
+    notice->refundQuantity = query.value(29).toDouble();
 }
 
 QString noticeSelectColumns()
@@ -94,7 +119,8 @@ QString noticeSelectColumns()
         "COALESCE((SELECT SUM(i.quantity) FROM inspection_notice_items i WHERE i.notice_id=n.id),0),"
         "COALESCE((SELECT SUM(i.qualified_quantity) FROM inspection_notice_items i WHERE i.notice_id=n.id),0),"
         "COALESCE((SELECT SUM(i.unqualified_quantity) FROM inspection_notice_items i WHERE i.notice_id=n.id),0),"
-        "COALESCE((SELECT SUM(i.inbound_quantity) FROM inspection_notice_items i WHERE i.notice_id=n.id),0) ");
+        "COALESCE((SELECT SUM(i.inbound_quantity) FROM inspection_notice_items i WHERE i.notice_id=n.id),0),"
+        "COALESCE((SELECT SUM(i.refund_quantity) FROM inspection_notice_items i WHERE i.notice_id=n.id),0) ");
 }
 }
 
@@ -222,12 +248,13 @@ bool InspectionService::replaceLines(qlonglong noticeId,
         double qualifiedQuantity = 0.0;
         double unqualifiedQuantity = 0.0;
         double inboundQuantity = 0.0;
+        double refundQuantity = 0.0;
     };
     QMap<qlonglong, ExistingResult> existingResults;
     QSqlQuery existing(m_database);
     existing.prepare(QStringLiteral(
         "SELECT id,material_id,quantity,batch_no,qualified_quantity,unqualified_quantity,"
-        "inbound_quantity FROM inspection_notice_items WHERE notice_id=?"));
+        "inbound_quantity,refund_quantity FROM inspection_notice_items WHERE notice_id=?"));
     existing.addBindValue(noticeId);
     if (!existing.exec()) {
         setError(errorMessage, QStringLiteral("读取原送检明细失败：%1")
@@ -238,9 +265,29 @@ bool InspectionService::replaceLines(qlonglong noticeId,
         existingResults.insert(existing.value(0).toLongLong(),
             {existing.value(1).toLongLong(), existing.value(2).toDouble(),
              existing.value(3).toString(), existing.value(4).toDouble(),
-             existing.value(5).toDouble(), existing.value(6).toDouble()});
+             existing.value(5).toDouble(), existing.value(6).toDouble(), existing.value(7).toDouble()});
     }
 
+    // Earlier versions regenerated line IDs on every notice edit. Resolve those
+    // references against the old line order before moving any retained lines.
+    if (!existingResults.isEmpty()) {
+        QSqlQuery relink(m_database);
+        relink.prepare(QStringLiteral(
+            "UPDATE inspection_result_items SET notice_item_id=COALESCE(("
+            "SELECT i.id FROM inspection_notice_items i WHERE i.notice_id=? "
+            "AND i.line_number=inspection_result_items.line_number "
+            "AND i.material_id=inspection_result_items.material_id "
+            "AND UPPER(TRIM(i.batch_no))=UPPER(TRIM(inspection_result_items.batch_no))"
+            "),notice_item_id) WHERE result_id IN (SELECT id FROM inspection_results WHERE notice_id=?) "
+            "AND NOT EXISTS(SELECT 1 FROM inspection_notice_items i "
+            "WHERE i.id=inspection_result_items.notice_item_id)"));
+        relink.addBindValue(noticeId);
+        relink.addBindValue(noticeId);
+        if (!relink.exec()) {
+            setError(errorMessage, QStringLiteral("关联原检验明细失败：%1").arg(relink.lastError().text()));
+            return false;
+        }
+    }
     QSqlQuery remove(m_database);
     remove.prepare(QStringLiteral("DELETE FROM inspection_notice_items WHERE notice_id=?"));
     remove.addBindValue(noticeId);
@@ -248,34 +295,38 @@ bool InspectionService::replaceLines(qlonglong noticeId,
         setError(errorMessage, QStringLiteral("清理原送检明细失败：%1").arg(remove.lastError().text()));
         return false;
     }
-    QSqlQuery insert(m_database);
-    insert.prepare(QStringLiteral(
+    const QString insertColumns = QStringLiteral(
         "INSERT INTO inspection_notice_items(notice_id,line_number,material_id,quantity,"
         "purchase_order_no,batch_no,supplier,qualified_quantity,unqualified_quantity,"
-        "inbound_quantity) VALUES(?,?,?,?,?,?,?,?,?,?)"));
+        "inbound_quantity,refund_quantity");
+    QSqlQuery newLine(m_database);
+    newLine.prepare(insertColumns + QStringLiteral(") VALUES(?,?,?,?,?,?,?,?,?,?,?)"));
+    QSqlQuery retainedLine(m_database);
+    retainedLine.prepare(insertColumns + QStringLiteral(",id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"));
+    QSet<qlonglong> includedItems;
     for (int index = 0; index < lines.size(); ++index) {
         const InspectionNoticeLine &line = lines.at(index);
-        double qualifiedQuantity = 0.0;
-        double unqualifiedQuantity = 0.0;
-        double inboundQuantity = 0.0;
         const auto previous = existingResults.constFind(line.id);
         if (previous != existingResults.cend()) {
-            const bool sameIdentity = previous->materialId == line.materialId
-                && previous->batchNumber.trimmed().compare(
-                    line.batchNumber.trimmed(), Qt::CaseInsensitive) == 0
-                && std::abs(previous->quantity - line.quantity) <= QuantityTolerance;
-            if (!sameIdentity && previous->inboundQuantity > QuantityTolerance) {
-                setError(errorMessage,
-                         QStringLiteral("第 %1 行已有合格品入库，不能改变该行物料、批号或送检数量。")
-                             .arg(index + 1));
+            if (includedItems.contains(line.id)) {
+                setError(errorMessage, QStringLiteral("第 %1 行重复引用原送检明细。").arg(index + 1));
                 return false;
             }
-            if (sameIdentity) {
-                qualifiedQuantity = previous->qualifiedQuantity;
-                unqualifiedQuantity = previous->unqualifiedQuantity;
-                inboundQuantity = previous->inboundQuantity;
-            }
+            includedItems.insert(line.id);
         }
+        const bool sameIdentity = previous != existingResults.cend()
+            && previous->materialId == line.materialId
+            && previous->batchNumber.trimmed().compare(
+                line.batchNumber.trimmed(), Qt::CaseInsensitive) == 0
+            && std::abs(previous->quantity - line.quantity) <= QuantityTolerance;
+        if (previous != existingResults.cend() && !sameIdentity
+            && (previous->inboundQuantity > QuantityTolerance || previous->refundQuantity > QuantityTolerance)) {
+            setError(errorMessage,
+                     QStringLiteral("第 %1 行已有入库或退款记录，不能改变该行物料、批号或送检数量。")
+                         .arg(index + 1));
+            return false;
+        }
+        QSqlQuery &insert = sameIdentity ? retainedLine : newLine;
         insert.bindValue(0, noticeId);
         insert.bindValue(1, index + 1);
         insert.bindValue(2, line.materialId);
@@ -283,12 +334,21 @@ bool InspectionService::replaceLines(qlonglong noticeId,
         insert.bindValue(4, textValue(line.purchaseOrderNumber));
         insert.bindValue(5, textValue(line.batchNumber));
         insert.bindValue(6, textValue(line.supplier));
-        insert.bindValue(7, qualifiedQuantity);
-        insert.bindValue(8, unqualifiedQuantity);
-        insert.bindValue(9, inboundQuantity);
+        insert.bindValue(7, sameIdentity ? previous->qualifiedQuantity : 0.0);
+        insert.bindValue(8, sameIdentity ? previous->unqualifiedQuantity : 0.0);
+        insert.bindValue(9, sameIdentity ? previous->inboundQuantity : 0.0);
+        insert.bindValue(10, sameIdentity ? previous->refundQuantity : 0.0);
+        if (sameIdentity) insert.bindValue(11, line.id);
         if (!insert.exec()) {
             setError(errorMessage, QStringLiteral("保存第 %1 行送检明细失败：%2")
                                        .arg(index + 1).arg(insert.lastError().text()));
+            return false;
+        }
+    }
+    for (auto previous = existingResults.cbegin(); previous != existingResults.cend(); ++previous) {
+        if (!includedItems.contains(previous.key())
+            && (previous->inboundQuantity > QuantityTolerance || previous->refundQuantity > QuantityTolerance)) {
+            setError(errorMessage, QStringLiteral("不能移除已有入库或退款记录的送检明细。"));
             return false;
         }
     }
@@ -454,13 +514,7 @@ bool InspectionService::updateNotice(qlonglong noticeId,
     }
     QSqlQuery refreshResult(m_database);
     refreshResult.prepare(QStringLiteral(
-        "UPDATE inspection_notices SET status=CASE "
-        "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
-        "AND ABS(i.quantity-i.qualified_quantity-i.unqualified_quantity)>0.0000001) THEN 'PENDING' "
-        "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
-        "AND i.unqualified_quantity>0.0000001) THEN 'PENDING' "
-        "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
-        "AND i.qualified_quantity-i.inbound_quantity>0.0000001) THEN 'QUALIFIED' ELSE 'USED' END,"
+        "UPDATE inspection_notices SET status=%1,"
         "inspection_result=CASE "
         "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
         "AND ABS(i.quantity-i.qualified_quantity-i.unqualified_quantity)>0.0000001) THEN 'PENDING' "
@@ -469,7 +523,7 @@ bool InspectionService::updateNotice(qlonglong noticeId,
         "completed_at=CASE WHEN EXISTS(SELECT 1 FROM inspection_notice_items i "
         "WHERE i.notice_id=inspection_notices.id "
         "AND ABS(i.quantity-i.qualified_quantity-i.unqualified_quantity)>0.0000001) "
-        "THEN NULL ELSE COALESCE(completed_at,?) END WHERE id=?"));
+        "THEN NULL ELSE COALESCE(completed_at,?) END WHERE id=?").arg(inspectionNoticeStatusSql()));
     refreshResult.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
     refreshResult.addBindValue(noticeId);
     if (!refreshResult.exec()) {
@@ -531,7 +585,7 @@ bool InspectionService::readNotice(qlonglong noticeId,
     lines.prepare(QStringLiteral(
         "SELECT i.id,i.line_number,i.material_id,m.code,m.name,m.specification,i.quantity,"
         "i.purchase_order_no,i.batch_no,i.supplier,i.qualified_quantity,"
-        "i.unqualified_quantity,i.inbound_quantity FROM inspection_notice_items i "
+        "i.unqualified_quantity,i.inbound_quantity,i.refund_quantity FROM inspection_notice_items i "
         "JOIN materials m ON m.id=i.material_id WHERE i.notice_id=? ORDER BY i.line_number"));
     lines.addBindValue(noticeId);
     if (!lines.exec()) {
@@ -553,6 +607,7 @@ bool InspectionService::readNotice(qlonglong noticeId,
         line.qualifiedQuantity = lines.value(10).toDouble();
         line.unqualifiedQuantity = lines.value(11).toDouble();
         line.inboundQuantity = lines.value(12).toDouble();
+        line.refundQuantity = lines.value(13).toDouble();
         result.lines.append(line);
     }
     *notice = result;
@@ -718,7 +773,7 @@ bool InspectionService::recordResult(qlonglong noticeId,
         QJsonObject arguments;
         arguments.insert("noticeId",BusinessWire::Codec<qlonglong>::put(noticeId));
         arguments.insert("result",BusinessWire::Codec<InspectionNoticeResult>::put(result));
-        const auto reply=RemoteBackend::rpc(m_database,"InspectionService.recordResult",arguments,errorMessage);
+        const auto reply=RemoteBackend::rpc(m_database,"InspectionService.recordResultWithDisposition",arguments,errorMessage);
         if(reply.contains("error")) return {};
         return BusinessWire::Codec<bool>::get(reply.value("result"));
     }
@@ -737,17 +792,7 @@ bool InspectionService::recordResult(qlonglong noticeId,
         return false;
     }
     QMap<qlonglong, InspectionNoticeLineResult> enteredLines;
-    for (const InspectionNoticeLineResult &line : result.lines) {
-        if (line.itemId <= 0 || !std::isfinite(line.qualifiedQuantity)
-            || !std::isfinite(line.unqualifiedQuantity)
-            || line.qualifiedQuantity < -QuantityTolerance
-            || line.unqualifiedQuantity < -QuantityTolerance
-            || enteredLines.contains(line.itemId)) {
-            setError(errorMessage, QStringLiteral("检验明细包含无效或重复的合格/不合格数量。"));
-            return false;
-        }
-        enteredLines.insert(line.itemId, line);
-    }
+    if (!collectResultLines(result.lines, enteredLines, errorMessage)) return false;
     if (!beginImmediate(errorMessage)) return false;
     QSqlQuery current(m_database);
     current.prepare(QStringLiteral("SELECT status FROM inspection_notices WHERE id=?"));
@@ -779,7 +824,7 @@ bool InspectionService::recordResult(qlonglong noticeId,
     QSqlQuery items(m_database);
     items.prepare(QStringLiteral(
         "SELECT i.id,i.line_number,i.material_id,m.code,m.name,m.specification,i.batch_no,"
-        "i.quantity,i.qualified_quantity,i.unqualified_quantity "
+        "i.quantity,i.qualified_quantity,i.unqualified_quantity,i.refund_quantity "
         "FROM inspection_notice_items i JOIN materials m ON m.id=i.material_id "
         "WHERE i.notice_id=? ORDER BY i.line_number"));
     items.addBindValue(noticeId);
@@ -796,7 +841,8 @@ bool InspectionService::recordResult(qlonglong noticeId,
         const double previousUnqualified = items.value(9).toDouble();
         const bool previouslyInspected = previousQualified > QuantityTolerance
             || previousUnqualified > QuantityTolerance;
-        const double available = previouslyInspected ? previousUnqualified : quantity;
+        const double available = previouslyInspected
+            ? previousUnqualified - items.value(10).toDouble() : quantity;
         if (available <= QuantityTolerance) continue;
         const auto entered = enteredLines.constFind(itemId);
         if (entered == enteredLines.cend()) {
@@ -889,7 +935,7 @@ bool InspectionService::recordResult(qlonglong noticeId,
     insertItem.prepare(QStringLiteral(
         "INSERT INTO inspection_result_items(result_id,notice_item_id,line_number,material_id,"
         "material_code,material_name,specification,batch_no,inspected_quantity,"
-        "qualified_quantity,unqualified_quantity) VALUES(?,?,?,?,?,?,?,?,?,?,?)"));
+        "qualified_quantity,unqualified_quantity,refund_quantity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"));
     for (const PendingLine &line : std::as_const(pendingLines)) {
         const InspectionNoticeLineResult entered = enteredLines.value(line.id);
         insertItem.bindValue(0, resultId);
@@ -903,6 +949,7 @@ bool InspectionService::recordResult(qlonglong noticeId,
         insertItem.bindValue(8, line.availableQuantity);
         insertItem.bindValue(9, qMax(0.0, entered.qualifiedQuantity));
         insertItem.bindValue(10, qMax(0.0, entered.unqualifiedQuantity));
+        insertItem.bindValue(11, entered.refundQuantity);
         if (!insertItem.exec()) {
             setError(errorMessage, QStringLiteral("保存本次检验明细失败：%1")
                                        .arg(insertItem.lastError().text()));
@@ -943,7 +990,8 @@ bool InspectionService::refreshNoticeResultSummary(qlonglong noticeId,
         double quantity = 0.0;
         double inboundQuantity = 0.0;
         double qualifiedQuantity = 0.0;
-        double unqualifiedQuantity = 0.0;
+        double repairQuantity = 0.0;
+        double refundQuantity = 0.0;
         bool hasResult = false;
     };
     QMap<qlonglong, ItemState> states;
@@ -977,7 +1025,8 @@ bool InspectionService::refreshNoticeResultSummary(qlonglong noticeId,
     QSqlQuery resultItems(m_database);
     resultItems.prepare(QStringLiteral(
         "SELECT ri.notice_item_id,ri.line_number,ri.material_id,ri.batch_no,"
-        "ri.inspected_quantity,ri.qualified_quantity,ri.unqualified_quantity,r.sequence_no "
+        "ri.inspected_quantity,ri.qualified_quantity,ri.unqualified_quantity,r.sequence_no,"
+        "COALESCE(ri.refund_quantity,0) "
         "FROM inspection_result_items ri JOIN inspection_results r ON r.id=ri.result_id "
         "WHERE r.notice_id=? ORDER BY r.sequence_no,ri.line_number"));
     resultItems.addBindValue(noticeId);
@@ -1000,7 +1049,8 @@ bool InspectionService::refreshNoticeResultSummary(qlonglong noticeId,
         const double inspected = resultItems.value(4).toDouble();
         const double qualified = resultItems.value(5).toDouble();
         const double unqualified = resultItems.value(6).toDouble();
-        const double available = state->hasResult ? state->unqualifiedQuantity : state->quantity;
+        const double refund = resultItems.value(8).toDouble();
+        const double available = state->hasResult ? state->repairQuantity : state->quantity;
         if (std::abs(qualified + unqualified - inspected) > QuantityTolerance
             || std::abs(inspected - available) > QuantityTolerance) {
             setError(errorMessage,
@@ -1011,20 +1061,20 @@ bool InspectionService::refreshNoticeResultSummary(qlonglong noticeId,
             return false;
         }
         state->qualifiedQuantity += qualified;
-        state->unqualifiedQuantity = unqualified;
+        state->repairQuantity = unqualified - refund;
+        state->refundQuantity += refund;
         state->hasResult = true;
     }
 
-    double totalQualified = 0.0;
     double totalUnqualified = 0.0;
-    double totalInbound = 0.0;
-    bool hasAnyResult = false;
+    bool hasUninspected = states.isEmpty();
     QSqlQuery updateItem(m_database);
     updateItem.prepare(QStringLiteral(
-        "UPDATE inspection_notice_items SET qualified_quantity=?,unqualified_quantity=? WHERE id=?"));
+        "UPDATE inspection_notice_items SET qualified_quantity=?,unqualified_quantity=?,refund_quantity=? "
+        "WHERE id=?"));
     for (auto state = states.cbegin(); state != states.cend(); ++state) {
-        const double qualified = state->hasResult ? state->qualifiedQuantity : 0.0;
-        const double unqualified = state->hasResult ? state->unqualifiedQuantity : 0.0;
+        const double qualified = state->qualifiedQuantity;
+        const double unqualified = state->repairQuantity + state->refundQuantity;
         if (qualified + QuantityTolerance < state->inboundQuantity) {
             setError(errorMessage,
                      QStringLiteral("第%1行已有%2个合格品入库，修改后的历次合格数量不能低于已入库数量。")
@@ -1034,16 +1084,15 @@ bool InspectionService::refreshNoticeResultSummary(qlonglong noticeId,
         }
         updateItem.bindValue(0, qualified);
         updateItem.bindValue(1, unqualified);
-        updateItem.bindValue(2, state->id);
+        updateItem.bindValue(2, state->refundQuantity);
+        updateItem.bindValue(3, state->id);
         if (!updateItem.exec()) {
             setError(errorMessage, QStringLiteral("更新送检汇总数量失败：%1")
                                        .arg(updateItem.lastError().text()));
             return false;
         }
-        totalQualified += qualified;
         totalUnqualified += unqualified;
-        totalInbound += state->inboundQuantity;
-        hasAnyResult = hasAnyResult || state->hasResult;
+        hasUninspected = hasUninspected || !state->hasResult;
     }
 
     QSqlQuery latest(m_database);
@@ -1060,20 +1109,15 @@ bool InspectionService::refreshNoticeResultSummary(qlonglong noticeId,
         return false;
     }
     const bool hasLatest = latest.next();
-    const QString nextStatus = !hasAnyResult || totalUnqualified > QuantityTolerance
-        ? QStringLiteral("PENDING")
-        : (totalQualified - totalInbound > QuantityTolerance
-               ? QStringLiteral("QUALIFIED") : QStringLiteral("USED"));
-    const QString resultStatus = !hasAnyResult
+    const QString resultStatus = hasUninspected
         ? QStringLiteral("PENDING")
         : (totalUnqualified > QuantityTolerance
                ? QStringLiteral("UNQUALIFIED") : QStringLiteral("QUALIFIED"));
     QSqlQuery updateNotice(m_database);
     updateNotice.prepare(QStringLiteral(
-        "UPDATE inspection_notices SET status=?,inspection_date=?,inspector_name=?,"
+        "UPDATE inspection_notices SET status=%1,inspection_date=?,inspector_name=?,"
         "inspection_result=?,conclusion=?,inspection_attachment_id=?,updated_by=?,updated_at=?,"
-        "completed_at=? WHERE id=?"));
-    updateNotice.addBindValue(nextStatus);
+        "completed_at=? WHERE id=?").arg(inspectionNoticeStatusSql()));
     updateNotice.addBindValue(hasLatest ? latest.value(0) : QVariant());
     updateNotice.addBindValue(hasLatest ? latest.value(1) : QVariant(QString()));
     updateNotice.addBindValue(resultStatus);
@@ -1117,7 +1161,7 @@ bool InspectionService::updateResult(qlonglong resultId,
         QJsonObject arguments;
         arguments.insert("resultId",BusinessWire::Codec<qlonglong>::put(resultId));
         arguments.insert("result",BusinessWire::Codec<InspectionNoticeResult>::put(result));
-        const auto reply=RemoteBackend::rpc(m_database,"InspectionService.updateResult",arguments,errorMessage);
+        const auto reply=RemoteBackend::rpc(m_database,"InspectionService.updateResultWithDisposition",arguments,errorMessage);
         if(reply.contains("error")) return {};
         return BusinessWire::Codec<bool>::get(reply.value("result"));
     }
@@ -1132,17 +1176,7 @@ bool InspectionService::updateResult(qlonglong resultId,
         return false;
     }
     QMap<qlonglong, InspectionNoticeLineResult> enteredLines;
-    for (const InspectionNoticeLineResult &line : result.lines) {
-        if (line.itemId <= 0 || !std::isfinite(line.qualifiedQuantity)
-            || !std::isfinite(line.unqualifiedQuantity)
-            || line.qualifiedQuantity < -QuantityTolerance
-            || line.unqualifiedQuantity < -QuantityTolerance
-            || enteredLines.contains(line.itemId)) {
-            setError(errorMessage, QStringLiteral("本次检验明细包含无效或重复数量。"));
-            return false;
-        }
-        enteredLines.insert(line.itemId, line);
-    }
+    if (!collectResultLines(result.lines, enteredLines, errorMessage)) return false;
     if (!beginImmediate(errorMessage)) return false;
     QSqlQuery current(m_database);
     current.prepare(QStringLiteral(
@@ -1233,13 +1267,14 @@ bool InspectionService::updateResult(qlonglong resultId,
     }
     QSqlQuery updateItem(m_database);
     updateItem.prepare(QStringLiteral(
-        "UPDATE inspection_result_items SET qualified_quantity=?,unqualified_quantity=? "
+        "UPDATE inspection_result_items SET qualified_quantity=?,unqualified_quantity=?,refund_quantity=? "
         "WHERE result_id=? AND notice_item_id=?"));
     for (auto entered = enteredLines.cbegin(); entered != enteredLines.cend(); ++entered) {
         updateItem.bindValue(0, qMax(0.0, entered->qualifiedQuantity));
         updateItem.bindValue(1, qMax(0.0, entered->unqualifiedQuantity));
-        updateItem.bindValue(2, resultId);
-        updateItem.bindValue(3, entered.key());
+        updateItem.bindValue(2, entered->refundQuantity);
+        updateItem.bindValue(3, resultId);
+        updateItem.bindValue(4, entered.key());
         if (!updateItem.exec() || updateItem.numRowsAffected() != 1) {
             setError(errorMessage, QStringLiteral("修改本次检验明细失败：%1")
                                        .arg(updateItem.lastError().text()));
@@ -1280,7 +1315,9 @@ bool InspectionService::readResult(qlonglong resultId,
         "SELECT r.id,r.notice_id,n.inspection_no,r.sequence_no,n.notification_date,"
         "n.purchase_order_no,n.supplier,r.inspection_date,r.inspector_name,r.conclusion,"
         "r.attachment_id,r.created_at,COUNT(ri.id),COALESCE(SUM(ri.qualified_quantity),0),"
-        "COALESCE(SUM(ri.unqualified_quantity),0) FROM inspection_results r "
+        "COALESCE(SUM(ri.unqualified_quantity),0),COALESCE(SUM(ri.refund_quantity),0),"
+        "COALESCE(SUM(CASE WHEN ri.refund_quantity IS NULL THEN ri.unqualified_quantity ELSE 0 END),0) "
+        "FROM inspection_results r "
         "JOIN inspection_notices n ON n.id=r.notice_id "
         "LEFT JOIN inspection_result_items ri ON ri.result_id=r.id WHERE r.id=? GROUP BY r.id,n.id"));
     query.addBindValue(resultId);
@@ -1305,11 +1342,13 @@ bool InspectionService::readResult(qlonglong resultId,
     value.lineCount = query.value(12).toInt();
     value.qualifiedQuantity = query.value(13).toDouble();
     value.unqualifiedQuantity = query.value(14).toDouble();
+    value.refundQuantity = query.value(15).toDouble();
+    value.undisposedQuantity = query.value(16).toDouble();
 
     QSqlQuery lines(m_database);
     lines.prepare(QStringLiteral(
         "SELECT notice_item_id,line_number,material_id,material_code,material_name,specification,"
-        "inspected_quantity,batch_no,qualified_quantity,unqualified_quantity "
+        "inspected_quantity,batch_no,qualified_quantity,unqualified_quantity,refund_quantity "
         "FROM inspection_result_items WHERE result_id=? ORDER BY line_number"));
     lines.addBindValue(resultId);
     if (!lines.exec()) {
@@ -1329,6 +1368,8 @@ bool InspectionService::readResult(qlonglong resultId,
         line.batchNumber = lines.value(7).toString();
         line.qualifiedQuantity = lines.value(8).toDouble();
         line.unqualifiedQuantity = lines.value(9).toDouble();
+        line.refundQuantity = lines.value(10).toDouble();
+        line.dispositionPending = lines.value(10).isNull() && line.unqualifiedQuantity > QuantityTolerance;
         value.lines.append(line);
     }
     *record = value;
@@ -1358,7 +1399,9 @@ bool InspectionService::listResults(const QString &keyword,
         "SELECT r.id,r.notice_id,n.inspection_no,r.sequence_no,n.notification_date,"
         "n.purchase_order_no,n.supplier,r.inspection_date,r.inspector_name,r.conclusion,"
         "r.attachment_id,r.created_at,COUNT(ri.id),COALESCE(SUM(ri.qualified_quantity),0),"
-        "COALESCE(SUM(ri.unqualified_quantity),0) FROM inspection_results r "
+        "COALESCE(SUM(ri.unqualified_quantity),0),COALESCE(SUM(ri.refund_quantity),0),"
+        "COALESCE(SUM(CASE WHEN ri.refund_quantity IS NULL THEN ri.unqualified_quantity ELSE 0 END),0) "
+        "FROM inspection_results r "
         "JOIN inspection_notices n ON n.id=r.notice_id "
         "LEFT JOIN inspection_result_items ri ON ri.result_id=r.id WHERE n.status<>'CANCELLED' ");
     const QString trimmed = keyword.trimmed();
@@ -1396,6 +1439,8 @@ bool InspectionService::listResults(const QString &keyword,
         value.lineCount = query.value(12).toInt();
         value.qualifiedQuantity = query.value(13).toDouble();
         value.unqualifiedQuantity = query.value(14).toDouble();
+        value.refundQuantity = query.value(15).toDouble();
+        value.undisposedQuantity = query.value(16).toDouble();
         records->append(value);
     }
     return true;

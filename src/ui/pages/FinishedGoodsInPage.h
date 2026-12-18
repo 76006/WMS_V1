@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Session.h"
+#include "services/ProductionTask.h"
 
 #include <QSqlDatabase>
 #include <QWidget>
@@ -29,6 +30,7 @@ signals:
 
 private slots:
     void loadRunDetails();
+    void loadStageDetails();
     void loadLocations();
     void generateSerialNumbers();
     void submit();
@@ -39,11 +41,13 @@ private:
     void resetSubmissionToken();
     void refreshInspectionChoices();
     void selectInspection();
+    void loadReceiptMaterial(qlonglong materialId);
 
     QSqlDatabase m_database;
     Session m_session;
     QComboBox *m_runCombo = nullptr;
     QComboBox *m_stageCombo = nullptr;
+    ProductionTask m_task;
     QComboBox *m_inspectionCombo = nullptr;
     QString m_currentStageKey;
     QString m_bomFingerprint;
@@ -60,8 +64,10 @@ private:
     QTextEdit *m_notesEdit = nullptr;
     QPushButton *m_submitButton = nullptr;
     QTableWidget *m_recentTable = nullptr;
+    QLabel *m_recentHeading = nullptr;
     QString m_submissionToken;
     qlonglong m_productMaterialId = 0;
+    bool m_newComponentMaterial = false;
     double m_plannedQuantity = 0.0;
     double m_receivedQuantity = 0.0;
     bool m_requireSerial = false;

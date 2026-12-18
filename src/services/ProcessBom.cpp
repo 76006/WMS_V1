@@ -7,6 +7,7 @@
 #include <QSet>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 
@@ -60,6 +61,25 @@ QJsonArray writeNodes(const QList<ProcessBomItem> &nodes)
     }
     return array;
 }
+
+void splitSubassemblies(ProcessBomItem &node, double parentQuantity, const QString &parentPath,
+                        QList<ProcessBomItem> &stages)
+{
+    if (node.items.isEmpty()) return;
+    const double perMachine = parentQuantity * node.quantity;
+    const auto label = node.name.isEmpty() ? node.code : node.name;
+    const auto path = parentPath.isEmpty() ? label : parentPath + QStringLiteral(" / ") + label;
+    for (auto &child : node.items)
+        splitSubassemblies(child, perMachine, path, stages);
+    if (!node.semiFinished) return;
+
+    // This stage makes the subassembly. Its parent consumes the stocked subassembly once.
+    auto stage = node;
+    stage.name = path;
+    stage.quantity = perMachine;
+    stages.append(std::move(stage));
+    node.items.clear();
+}
 }
 
 bool ProcessBom::parse(const QByteArray &json, ProcessBom &bom, QString &error)
@@ -110,6 +130,7 @@ bool ProcessBom::resolveMaterials(QSqlDatabase db, QString &error)
         for (auto &item : nodes) {
             if (!item.code.isEmpty()) {
                 item.materialId = 0;
+                item.semiFinished = false;
                 item.issueError = QStringLiteral("缺少物料档案");
                 byCode[item.code.toUpper()].append(&item);
             }
@@ -130,6 +151,7 @@ bool ProcessBom::resolveMaterials(QSqlDatabase db, QString &error)
         while (query.next()) {
             for (auto *item : byCode.value(query.value(0).toString().toUpper())) {
                 item->materialId = query.value(1).toLongLong();
+                item->semiFinished = query.value(3).toString() == QStringLiteral("SEMI");
                 item->specification = query.value(4).toString();
                 item->category = query.value(5).toString();
                 item->unit = query.value(6).toString();
@@ -142,6 +164,27 @@ bool ProcessBom::resolveMaterials(QSqlDatabase db, QString &error)
         }
     }
     return true;
+}
+
+QList<ProcessBomItem> ProcessBom::issueGroups() const
+{
+    QList<ProcessBomItem> stages;
+    ProcessBomItem assembly;
+    assembly.name = QStringLiteral("整机装配");
+    const bool namedRecipe = std::any_of(groups.cbegin(), groups.cend(),
+        [](const ProcessBomItem &node) { return node.code.isEmpty(); });
+    for (auto node : groups) {
+        // Named recipes may also have coded process groups alongside the named ones.
+        const bool explicitGroup = node.code.isEmpty() ||
+            (namedRecipe && !node.semiFinished && !node.items.isEmpty());
+        splitSubassemblies(node, 1, {}, stages);
+        if (explicitGroup)
+            stages.append(std::move(node));
+        else
+            assembly.items.append(std::move(node));
+    }
+    if (!assembly.items.isEmpty()) stages.append(std::move(assembly));
+    return stages;
 }
 
 bool ProcessBomItem::issueMaterials(double count, QList<ProcessBomUsage> &lines, QString &error) const

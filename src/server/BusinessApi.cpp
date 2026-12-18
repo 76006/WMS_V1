@@ -1,5 +1,6 @@
 #include "server/BusinessApi.h"
 #include "server/BusinessRpc.h"
+#include "server/WebPermissions.h"
 #include "server/TestLoginPasswords.h"
 #include "core/PasswordHasher.h"
 #include "network/QueryBridge.h"
@@ -98,6 +99,12 @@ QHttpServerResponse BusinessApi::data(const QHttpServerRequest &request)
     if(!user.exec()) {m_sessions.erase(session);return error(QStringLiteral("数据库连接已失效，请重新登录"),Status::Unauthorized);}
     if(!user.next() || !user.value(1).toBool()){m_sessions.erase(session);return error(QStringLiteral("账号已停用"),Status::Unauthorized);}
     const bool admin=user.value(0).toString()=="ADMIN";
+    const bool rpc=payload.value("kind").toString()=="rpc";
+    QString method=payload.value("method").toString();
+    const bool webSettings = rpc && (method == "WebPermissions.read" || method == "WebPermissions.save");
+    if (webSettings && !admin) return error(QStringLiteral("只有管理员可以设置网页权限。"),Status::Forbidden);
+    if (webSettings && method == "WebPermissions.read")
+        return QHttpServerResponse(WebPermissions::read(raw).menu());
     QSet<QString> permissions;
     QSqlQuery allowed(raw);allowed.prepare("SELECT permission_code FROM role_permissions WHERE role_id=(SELECT role_id FROM users WHERE id=?) AND is_allowed=1");allowed.addBindValue(session->user);
     if(!allowed.exec())return error(QStringLiteral("权限读取失败"),Status::ServiceUnavailable);
@@ -114,15 +121,16 @@ QHttpServerResponse BusinessApi::data(const QHttpServerRequest &request)
         if(cached.value(0).toLongLong()!=session->user || cached.value(1).toString()!=fingerprint)return error(QStringLiteral("请求标识已用于其他操作"),Status::Conflict);
         return QHttpServerResponse(QJsonDocument::fromJson(cached.value(2).toByteArray()).object());
     }
-    const bool rpc=payload.value("kind").toString()=="rpc";
-    const auto method=payload.value("method").toString();
-    QString sql=payload.value("sql").toString().trimmed();
+    // Older servers must reject split results instead of silently discarding the refund.
+    if (method == "InspectionService.recordResultWithDisposition") method = "InspectionService.recordResult";
+    if (method == "InspectionService.updateResultWithDisposition") method = "InspectionService.updateResult";
+    QString sql=rpc ? QString{} : payload.value("sql").toString().trimmed();
     const QString cleaned=lexical(sql).toLower();
     const bool begin=cleaned=="begin" || cleaned=="begin immediate",commit=cleaned=="commit",rollback=cleaned=="rollback";
     bool write=rpc && businessPermission(method)!="VIEW_INVENTORY";
     QString required;
     if(rpc) {
-        required=businessPermission(method);
+        required=webSettings ? QStringLiteral("MANAGE_SYSTEM") : businessPermission(method);
         if(method=="AttachmentService.uploadDocumentAttachment")required="FORM_WRITE";
         if(method=="InventoryService.postStockDocument") {
             const auto kind=payload.value("arguments").toObject().value("request").toObject().value("documentType").toString();
@@ -174,6 +182,16 @@ QHttpServerResponse BusinessApi::data(const QHttpServerRequest &request)
         }
     }
     if(!has(required))return error(QStringLiteral("当前账号没有执行此操作的权限"),Status::Forbidden);
+    if (rpc && (method == "InspectionService.updateResult" || method == "InspectionService.recordResult")) {
+        const auto lines = payload.value("arguments").toObject().value("result").toObject().value("lines").toArray();
+        for (const auto line : lines) {
+            const auto item = line.toObject();
+            if (!item.contains("refundQuantity")
+                && (method == "InspectionService.updateResult" || item.value("unqualifiedQuantity").toDouble() > 0)) {
+                return error(QStringLiteral("请更新桌面客户端后再保存检验结果，以保留返修和退款数量。"));
+            }
+        }
+    }
     if(rpc && !admin && QStringList{"InventoryService.reversePostedDocument","InventoryService.reverseItem","InventoryService.reverseTransfer"}.contains(method)) {
         const auto arguments=payload.value("arguments").toObject();QSqlQuery owner(raw);
         if(method=="InventoryService.reversePostedDocument") {
@@ -192,7 +210,9 @@ QHttpServerResponse BusinessApi::data(const QHttpServerRequest &request)
     const bool operationTransaction=!commit && (write || initialDepth>0);
     if(operationTransaction && !database.begin(&message))return error(message,Status::Conflict);
     QJsonObject result;
-    if(!commit)result=rpc?dispatchBusinessRpc(database.database(),session->user,method,payload.value("arguments").toObject()):database.execute(payload);
+    if (webSettings) {
+        result = WebPermissions::save(raw, payload.value("arguments").toObject());
+    } else if(!commit)result=rpc?dispatchBusinessRpc(database.database(),session->user,method,payload.value("arguments").toObject()):database.execute(payload);
     if(result.contains("error")){
         if(operationTransaction)while(database.depth()>initialDepth)database.rollback();
         return QHttpServerResponse(result);

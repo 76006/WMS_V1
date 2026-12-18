@@ -34,7 +34,7 @@ def inspect(path):
 samples = OUT / "samples"
 subprocess.run([EXE, samples], check=True, cwd=ROOT, env=ENV)
 forms = sorted(samples.glob("*-*.xlsx"))
-assert len(forms) == 36
+assert len(forms) == 42
 for path in forms:
     brand, kind, count = path.stem.split("-")
     count = int(count)
@@ -44,8 +44,10 @@ for path in forms:
     assert sheet.find("s:pageSetup", NS).get("fitToWidth") == "1"
     names = {n.get("name"): n.text for n in book.findall("s:definedNames/s:definedName", NS)}
     assert "_xlnm.Print_Area" in names
-    if kind in ("rawInbound", "finishedInbound"):
+    if kind in ("rawInbound", "finishedInbound", "semiFinishedInbound"):
         assert cells["D5"] == "000123" and cells["H5"] == 1 and cells[f"H{4+count}"] == count
+        if kind == "semiFinishedInbound":
+            assert "".join(cells["A1"].split()) == "半成品入库单"
         if kind == "rawInbound":
             assert cells["I4"] == "供应商" and cells["J5"] == "备注0"
             assert cells[f"A{5+max(count,2)}"] == "入  库  人："
@@ -97,4 +99,4 @@ with tempfile.TemporaryDirectory(dir=OUT) as directory:
         template.write_text(invalid, encoding="utf-8")
         assert subprocess.run(command, cwd=work, env=ENV, capture_output=True).returncode != 0
         assert output.read_bytes() == prior
-print("PASS: 36 business forms, list export, JSON column edits and atomic failure handling")
+print("PASS: 42 business forms, list export, JSON column edits and atomic failure handling")

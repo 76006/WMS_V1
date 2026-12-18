@@ -33,6 +33,8 @@
 #include <utility>
 
 namespace {
+constexpr int SemiFinishedMaterialRole = Qt::UserRole + 1;
+
 enum Column {
     RowNumberColumn,
     MaterialColumn,
@@ -117,6 +119,7 @@ BusinessDocumentEditDialog::BusinessDocumentEditDialog(QSqlDatabase database,
     m_numberEdit = new QLineEdit(body);
     m_typeCombo = new QComboBox(body);
     m_typeCombo->setEditable(true);
+    m_typeCombo->setInsertPolicy(QComboBox::NoInsert);
     const QList<QPair<QString, QString>> types = {
         {QStringLiteral("CGRK"), QStringLiteral("采购入库")},
         {QStringLiteral("SCWG"), QStringLiteral("生产完工入库")},
@@ -267,6 +270,11 @@ bool BusinessDocumentEditDialog::loadDocument()
         return false;
     }
     m_numberEdit->setText(m_original.documentNumber);
+    // Both receipt entry points keep their accounting code when editing a component receipt.
+    const QString receiptCode = m_original.documentType == QStringLiteral("SCWG")
+        ? QStringLiteral("SCWG") : QStringLiteral("CPRK");
+    m_semiFinishedTypeText = receiptCode + QStringLiteral(" - 半成品入库");
+    m_typeCombo->insertItem(m_typeCombo->findData(receiptCode) + 1, m_semiFinishedTypeText, receiptCode);
     int index = m_typeCombo->findData(m_original.documentType);
     if (index >= 0) m_typeCombo->setCurrentIndex(index);
     else m_typeCombo->setEditText(m_original.documentType);
@@ -295,7 +303,34 @@ bool BusinessDocumentEditDialog::loadDocument()
     m_logisticsEdit->setText(m_original.logisticsCompany);
     m_trackingEdit->setText(m_original.trackingNumber);
     for (const PostedDocumentEditLine &line : std::as_const(m_original.lines)) addLine(line);
+    if (m_original.productionRunId > 0) {
+        QSqlQuery stage(m_database);
+        stage.prepare(QStringLiteral("SELECT stage_key FROM production_document_stages WHERE document_id=?"));
+        stage.addBindValue(m_documentId);
+        if (!stage.exec()) {
+            QMessageBox::warning(this, QStringLiteral("无法读取单据的生产阶段"), stage.lastError().text());
+            return false;
+        }
+        if (stage.next()) m_productionStageKey = stage.value(0).toString();
+    }
+    if (m_original.documentType == receiptCode && m_original.stockDirection == QStringLiteral("IN")
+        && isSemiFinishedReceipt())
+        m_typeCombo->setCurrentIndex(m_typeCombo->findText(m_semiFinishedTypeText));
     return true;
+}
+
+bool BusinessDocumentEditDialog::isSemiFinishedReceipt() const
+{
+    bool allSemiFinished = m_lines->rowCount() > 0;
+    for (int row = 0; row < m_lines->rowCount(); ++row) {
+        const auto *material = qobject_cast<QComboBox *>(m_lines->cellWidget(row, MaterialColumn));
+        if (!material || !material->currentData(SemiFinishedMaterialRole).toBool()) {
+            allSemiFinished = false;
+            break;
+        }
+    }
+    return OfficeTemplateService::productionInboundKind(m_productionStageKey, allSemiFinished)
+        == OfficeFormKind::SemiFinishedInbound;
 }
 
 QComboBox *BusinessDocumentEditDialog::materialCombo(qlonglong selectedMaterialId) const
@@ -304,10 +339,14 @@ QComboBox *BusinessDocumentEditDialog::materialCombo(qlonglong selectedMaterialI
     combo->setMinimumWidth(230);
     combo->addItem(QStringLiteral("请选择物料"), qlonglong(0));
     QSqlQuery query(m_database);
-    query.exec(QStringLiteral("SELECT id,code,name FROM materials ORDER BY code COLLATE NOCASE"));
-    while (query.next())
+    query.exec(QStringLiteral("SELECT m.id,m.code,m.name,c.code FROM materials m "
+                              "LEFT JOIN material_categories c ON c.id=m.category_id ORDER BY m.code COLLATE NOCASE"));
+    while (query.next()) {
         combo->addItem(QStringLiteral("%1 - %2").arg(query.value(1).toString(), query.value(2).toString()),
                        query.value(0));
+        combo->setItemData(combo->count() - 1, query.value(3).toString() == QStringLiteral("SEMI"),
+                           SemiFinishedMaterialRole);
+    }
     ComboBoxSearch::enableContainsSearch(combo, QStringLiteral("输入物料号或名称"));
     const int index = combo->findData(selectedMaterialId);
     if (index >= 0) combo->setCurrentIndex(index);
@@ -432,6 +471,17 @@ PostedDocumentEdit BusinessDocumentEditDialog::editedDocument(QString *errorMess
     if (result.documentType.isEmpty())
         result.documentType = m_typeCombo->currentData().toString().trimmed().toUpper();
     result.stockDirection = m_directionCombo->currentData().toString();
+    const QString typeText = m_typeCombo->currentText().trimmed();
+    if (typeText == m_semiFinishedTypeText &&
+        (result.stockDirection != QStringLiteral("IN") || !isSemiFinishedReceipt())) {
+        if (errorMessage) *errorMessage = QStringLiteral("半成品入库需要选择入库方向，并关联组件完工阶段或填写半成品物料。");
+        return {};
+    }
+    if (typeText == QStringLiteral("CPRK - 成品入库") && result.stockDirection == QStringLiteral("IN")
+        && isSemiFinishedReceipt()) {
+        if (errorMessage) *errorMessage = QStringLiteral("当前阶段或明细对应半成品，请选择“半成品入库”。");
+        return {};
+    }
     result.status = m_statusCombo->currentData().toString();
     result.documentDate = m_dateEdit->date();
     result.deliveryDate = m_deliveryDateEdit->date();

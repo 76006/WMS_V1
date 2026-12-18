@@ -1,11 +1,122 @@
 """Full business HTTP flows against disposable PostgreSQL databases."""
 import hashlib,json,os,secrets,socket,subprocess,time,uuid,concurrent.futures
 import lan_integration as base
+from opening_inventory_reimport import verify_opening_reimport
 
 BUILD=base.BUILD
 SERVER=base.BUILD/'WmsServer.exe'
 
-def main():
+def inspected_receipt(rpc, document, line, date, material):
+    draft = {'notificationDate':date, 'arrivalDate':date, 'entrustedBy':'采购',
+             'notificationDepartment':'仓库', 'lines':[{'materialId':str(material), 'quantity':10,
+                                                       'batchNumber':'IQC-1'}]}
+    notice_id = rpc('InspectionService.createNotice', {'draft':draft})['noticeId']
+    def notice():
+        return rpc('InspectionService.readNotice', {'noticeId':notice_id})['notice']
+    item = notice()['lines'][0]['id']
+    def record(qualified, failed, refund):
+        result = {'inspectionDate':date, 'inspectorName':'检验员', 'attachmentFileName':'检验.txt',
+                  'attachmentMimeType':'text/plain', 'attachmentData':'aW5zcGVjdGlvbiBvaw==',
+                  'lines':[{'itemId':item, 'qualifiedQuantity':qualified, 'unqualifiedQuantity':failed,
+                            'refundQuantity':refund}]}
+        rpc('InspectionService.recordResultWithDisposition', {'noticeId':notice_id, 'result':result})
+    record(7, 3, 1)
+    first = notice()
+    base.expect(first['status'] == 'PENDING' and first['lines'][0]['refundQuantity'] == 1,
+                'mixed inspection keeps the repair on the original notice')
+    checked = document('CGRK', [line(7,batch='IQC-1')]) | {'inspectionNoticeId':notice_id}
+    posted = rpc('InventoryService.postStockDocument', {'request':checked,'inbound':True})['postedDocument']
+    base.expect(notice()['inboundQuantity'] == 7 and notice()['status'] == 'PENDING',
+                'qualified units enter stock while the repair remains open')
+    record(0, 2, 2)
+    final = notice()
+    base.expect(final['status'] == 'USED' and final['refundQuantity'] == 3 and final['inboundQuantity'] == 7,
+                'refunding remaining repairs closes inspection after qualified stock was received')
+    records = rpc('InspectionService.listResults', {'keyword':final['inspectionNumber']})['records']
+    base.expect(sorted(r['refundQuantity'] for r in records) == [1,2],
+                'inspection history keeps the refund split for both rounds')
+    return posted
+
+def check_receipt_quantity_revision(rpc, scalar, inserted, document, line, dbname, category, warehouse, location):
+    material = inserted("INSERT INTO materials(code,name,unit,category_id,require_batch) VALUES(?,?,?,?,1)",
+                        ["REV-QTY", "Correction test", "pcs", category])
+
+    def post(batch, qty, inbound):
+        kind = "QTRK" if inbound else "QTCK"
+        request = document(kind, [line(qty, material, batch, warehouse, location)])
+        return rpc("InventoryService.postStockDocument", {"request": request, "inbound": inbound})["postedDocument"]["documentId"]
+
+    def load(doc_id):
+        return rpc("InventoryService.loadPostedDocument", {"documentId": doc_id})["document"]
+
+    def balance(batch):
+        return float(scalar("SELECT quantity FROM stock_balances WHERE material_id=? AND batch_no=?", [material, batch]))
+
+    # An older database can have stock brought forward without an opening ledger entry.
+    for batch, qty in [("OTHER", 80), ("OPENING", 70)]:
+        base.sql(f"INSERT INTO wms_business.stock_balances(material_id,warehouse_id,location_id,batch_no,quantity) "
+                 f"VALUES({material},{warehouse},{location},'{batch}',{qty})", dbname)
+    unrelated = post("OTHER", 30, False)
+    receipt = post("CORRECT", 2000, True)
+    issue = post("CORRECT", 400, False)
+    receipt_time = scalar("SELECT occurred_at FROM inventory_ledger WHERE document_id=?", [receipt])
+    edit = load(receipt)
+    edit["lines"][0]["quantity"] = 1000
+    rpc("InventoryService.revisePostedDocument", {"document": edit})
+    assert load(receipt)["lines"][0]["quantity"] == 1000 and load(issue)["lines"][0]["quantity"] == 400
+    assert scalar("SELECT occurred_at FROM inventory_ledger WHERE document_id=?", [receipt]) == receipt_time
+    assert balance("CORRECT") == 600 and balance("OTHER") == 50 and balance("OPENING") == 70
+    assert float(scalar("SELECT quantity_before FROM inventory_ledger WHERE document_id=?", [unrelated])) == 80
+    assert float(scalar("SELECT quantity_before FROM inventory_ledger WHERE document_id=?", [issue])) == 1000
+    assert float(scalar("SELECT quantity_after FROM inventory_ledger WHERE document_id=?", [issue])) == 600
+    base.expect(True, "receipt 2000 -> 1000 after dispatching 400 leaves 600 and preserves unrelated batches")
+
+    edit["lines"][0]["quantity"] = 300
+    failure = rpc("InventoryService.revisePostedDocument", {"document": edit}, allow_error=True)
+    assert load(issue)["documentNumber"] in failure["error"] and "100" in failure["error"]
+    assert load(receipt)["lines"][0]["quantity"] == 1000 and balance("CORRECT") == 600
+    # Moving the inbound quantity away from the issued batch would strand its 400-unit dispatch.
+    edit["lines"][0].update(quantity=1000, batchNo="MOVED")
+    assert "error" in rpc("InventoryService.revisePostedDocument", {"document": edit}, allow_error=True)
+    assert balance("CORRECT") == 600 and load(receipt)["lines"][0]["batchNo"] == "CORRECT"
+    edit = load(receipt)
+    edit["lines"][0]["quantity"] = 400
+    rpc("InventoryService.revisePostedDocument", {"document": edit})
+    assert balance("CORRECT") == 0
+    base.expect(True, "a real shortage in the original batch rolls back the whole correction")
+
+    edit = load(unrelated)
+    edit["lines"][0]["quantity"] = 40
+    rpc("InventoryService.revisePostedDocument", {"document": edit})
+    assert balance("OTHER") == 40
+    # The new batch has only a carried balance and the old batch loses its only movement.
+    edit["lines"][0]["batchNo"] = "OPENING"
+    rpc("InventoryService.revisePostedDocument", {"document": edit})
+    assert balance("OTHER") == 80 and balance("OPENING") == 30
+    base.expect(True, "moving the only ledger row preserves opening stock on both batches")
+
+    # The same edit service rewrites both sides of an existing transfer.
+    target = inserted("INSERT INTO locations(warehouse_id,code,name) VALUES(?,?,?)",
+                      [warehouse, "REV-TARGET", "Transfer destination"])
+    origin = post("TRANSFER", 100, True)
+    transfer = line(40, material, "TRANSFER", warehouse, location)
+    transfer.update(documentDate=load(origin)["documentDate"], documentType="DB", handlerName="test",
+                    targetWarehouseId=str(warehouse), targetLocationId=str(target))
+    transfer_id = rpc("InventoryService.postTransfer", {"request": transfer})["postedDocument"]["documentId"]
+    edit = load(transfer_id)
+    edit["lines"][0]["quantity"] = 25
+    rpc("InventoryService.revisePostedDocument", {"document": edit})
+    for shelf, expected in [(location, 75), (target, 25)]:
+        assert float(scalar("SELECT quantity FROM stock_balances WHERE material_id=? AND location_id=? AND batch_no=?",
+                            [material, shelf, "TRANSFER"])) == expected
+    edit = load(origin)
+    edit["documentDate"] = "2099-01-01"
+    assert "error" in rpc("InventoryService.revisePostedDocument", {"document": edit}, allow_error=True)
+    assert load(origin)["documentDate"] != "2099-01-01"
+    base.expect(True, "transfer corrections update both locations and moving a receipt after dispatch is atomic")
+
+
+def main(receipt_revision_only=False):
     databases=[];processes=[]
     password=secrets.token_urlsafe(24)
     database_owner = base.sql("SELECT rolname FROM pg_roles WHERE rolname IN "
@@ -71,6 +182,9 @@ def main():
                         'inventory search treats percent as a literal')
             base.expect(base.api(port, '/api/v2/data', {'kind': 'rpc'})[0] == 401,
                         'public inventory access does not authorize business operations')
+            check_receipt_quantity_revision(rpc, scalar, inserted, document, line, name, cat, wh, loc)
+            if receipt_revision_only:
+                continue
             serial_material = inserted('INSERT INTO materials(code,name,unit,category_id,require_batch,require_serial) '
                                        'VALUES(?,?,?,?,1,1)', ['FLEX-SN', 'Serialized part', 'pcs', cat])
             other_product = inserted("INSERT INTO materials(code,name,unit,category_id) VALUES(?,?,?,?)",
@@ -137,12 +251,18 @@ def main():
             task = int(scalar("SELECT id FROM production_runs WHERE batch_no='SHARED-BATCH'"))
             nodes = [
                 dict(key='0', parent='', material=str(finished), code='TEST-FG', name='Product A',
-                     model='', category='FINISHED', quantity=1, perMachine=1, processBom=True),
-                dict(kind='processGroup', key='process:1', parent='0', name='Assembly', code='ASM',
+                     model='', category='FINISHED', quantity=1, perMachine=1, processBom=True, processIssuesOnly=True),
+                dict(kind='processGroup', key='process:1', parent='0', name='Assembly', code='',
                      model='', perMachine=2, issueError=''),
                 dict(kind='processMaterial', parent='process:1', material=str(component),
                      code='FLEX-RAW', name='Part', quantity=1)]
             snapshot = json.dumps(nodes, sort_keys=True, separators=(',', ':'))
+            # Posting compares the saved task with the current recipe. Keep both in sync
+            # so the test can post valid documents before exercising stale fingerprints.
+            recipe = dict(productCode='TEST-FG', groups=[dict(name='Assembly', quantity=2,
+                          items=[dict(code='FLEX-RAW', name='Part', quantity=0.5)])])
+            base.sql(f"INSERT INTO wms_business.process_boms(product_material_id,payload) "
+                     f"VALUES({finished},'{json.dumps(recipe)}')", name)
             base.sql(f"INSERT INTO wms_business.production_task_boms(production_run_id,payload) "
                      f"VALUES({task},'{snapshot}')", name)
             stage = {'productionStageKey':'process:1', 'productionBomFingerprint':hashlib.sha256(snapshot.encode()).hexdigest()}
@@ -212,6 +332,30 @@ def main():
             base.expect(original_line['unitUsage'] == 0.4 and float(scalar(
                 'SELECT unit_usage FROM issue_line_usage WHERE document_item_id=?', [old_edit['lines'][0]['itemId']])) == 0.4,
                 'historical issue and return revisions use eight parts divided by twenty stage groups')
+            def receive_group(lot):
+                slip = document('CPRK', [line(2, 0, lot)])
+                slip.update(stage, productionRunId=str(task))
+                return rpc('InventoryService.postFinishedGoodsInbound', {'document':slip})['postedDocument']['documentId']
+            first_group = receive_group('GROUP-LOT-1')
+            second_group = receive_group('GROUP-LOT-2')
+            group_material = int(scalar('SELECT material_id FROM business_document_items WHERE document_id=?', [first_group]))
+            base.expect(int(scalar('SELECT material_id FROM business_document_items WHERE document_id=?', [second_group])) == group_material
+                        and scalar('SELECT name FROM materials WHERE id=?', [group_material]) == 'Assembly'
+                        and int(scalar('SELECT COUNT(*) FROM stock_balances WHERE material_id=? AND quantity=2', [group_material])) == 2,
+                        'two physical lots reuse the new process-component archive')
+            base.expect(int(scalar('SELECT COUNT(*) FROM production_document_stages WHERE production_run_id=? AND document_id IN (?,?)',
+                                   [task, first_group, second_group])) == 2
+                        and scalar('SELECT status FROM production_runs WHERE id=?', [task]) == 'OPEN',
+                        'component receipts retain their parent run without completing the finished product')
+            if os.environ.get('WMS_TRACE_UI_TEST') == '1':
+                rpc('InventoryService.postProductionIssue', {
+                    'run':{'batchNo':'A0126003','productMaterialId':str(finished),'plannedQuantity':1},
+                    'document':document('SCLL',[line(1, group_material, 'GROUP-LOT-1')])})
+                trace = base.run([base.ROOT / 'outputs/receipt-trace-test/receipt_trace_smoke.exe', '--lan'],
+                                 env=env | {'WMS_TRACE_URL':f'http://127.0.0.1:{port}', 'WMS_TRACE_TOKEN':token,
+                                            'QT_FORCE_STDERR_LOGGING':'1'}, check=False)
+                base.expect(trace.returncode == 0,
+                            f'{product}: Qt trace finds independent lots and separates producing and consuming plans. {trace.stderr}')
             issue=rpc('InventoryService.postProductionIssue',{'run':{'batchNo':'PROD-1','productMaterialId':str(finished),'plannedQuantity':5},'document':document('SCLL',[line(10)])})
             issue_id=issue['postedDocument']['documentId']
             item=scalar('SELECT id FROM business_document_items WHERE document_id=?',[issue_id])
@@ -236,14 +380,7 @@ def main():
             rpc('InventoryService.reversePostedDocument',{'documentId':outbound['documentId'],'handlerName':'联调人员','reason':'测试整单撤销'})
             base.expect(float(scalar('SELECT quantity FROM stock_balances WHERE material_id=? AND warehouse_id=?',[material,wh]))==93,'posted document revision and full reversal recalculate inventory')
             # Inspection, split qualified receipts and shared binary attachments.
-            notice=rpc('InspectionService.createNotice',{'draft':{'notificationDate':date,'arrivalDate':date,'entrustedBy':'采购','notificationDepartment':'仓库','supplier':'测试供应商','lines':[{'materialId':str(material),'quantity':5,'batchNumber':'IQC-1'}]}})['noticeId']
-            record=rpc('InspectionService.readNotice',{'noticeId':notice})['notice']
-            rpc('InspectionService.recordResult',{'noticeId':notice,'result':{'inspectionDate':date,'inspectorName':'检验员','conclusion':'合格','attachmentFileName':'检验.txt','attachmentMimeType':'text/plain','attachmentData':'aW5zcGVjdGlvbiBvaw==','lines':[{'itemId':record['lines'][0]['id'],'qualifiedQuantity':5,'unqualifiedQuantity':0}]}})
-            results=rpc('InspectionService.listResults',{'keyword':''})['records']
-            rpc('InspectionService.readResult',{'resultId':results[0]['id']})
-            checked=document('CGRK',[line(5,batch='IQC-1')]);checked.update({'requiresInspection':True,'inspectionNoticeId':notice})
-            checked_doc=rpc('InventoryService.postStockDocument',{'request':checked,'inbound':True})['postedDocument']
-            base.expect(rpc('InspectionService.readNotice',{'noticeId':notice})['notice']['inboundQuantity']==5,'inspection result and qualified receipt share server state')
+            checked_doc = inspected_receipt(rpc, document, line, date, material)
             import base64
             binary=base64.b64encode(b'attachment-test\x00\xff').decode()
             aid=rpc('AttachmentService.uploadDocumentAttachment',{'documentId':checked_doc['documentId'],'fileName':'test.txt','mimeType':'text/plain','data':binary})['attachmentId']
@@ -302,6 +439,7 @@ def main():
             rpc('InventoryService.importInitialInventoryInCurrentTransaction',{'request':initial})
             query('COMMIT')
             base.expect(float(scalar("SELECT SUM(s.quantity) FROM stock_balances s JOIN materials m ON m.id=s.material_id WHERE m.code='IMPORT-TEST'"))==7,'initial inventory import commits with desktop transaction')
+            verify_opening_reimport(rpc, scalar, wh, loc, date)
             sessions=[base.api(port,'/api/v2/login',{'product':product,'username':'admin','password':password})[1]['token'] for _ in range(5)]
             def concurrent_out(session):return rpc('InventoryService.postStockDocument',{'request':document('QTCK',[line(30)]),'inbound':False},session=session,allow_error=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:results=list(pool.map(concurrent_out,sessions))
@@ -316,7 +454,8 @@ def main():
                     {'code':'test-raw','quantity':1}]}]},
                 {'name':'Assembly B','items':[{'code':'TEST-RAW','quantity':2}]}]}
             base.sql(f"INSERT INTO wms_business.process_boms(product_material_id,payload) "
-                     f"VALUES ({finished},'{json.dumps(bom)}')",name)
+                     f"VALUES ({finished},'{json.dumps(bom)}') ON CONFLICT(product_material_id) "
+                     f"DO UPDATE SET payload=excluded.payload",name)
             status, filters = base.api(port,'/stock/filters')
             groups = {g['label']:g['id'] for g in filters['modules'] if g['product']=='TEST-FG'}
             base.expect(status==200 and len(groups)==2 and any(
@@ -332,10 +471,20 @@ def main():
             for search in (criteria+'&module=none', f'/stock?warehouse={wh2}&location={loc}',
                            f'/stock?q=TEST-RAW&category={fgcat}'):
                 base.expect(base.api(port,search)[1]['items']==[], 'combined filters exclude mismatches')
+            if os.environ.get('WMS_TEST_WEB') == '1':
+                from web_integration import verify_web
+                # PROD-1 issued ten and returned two. Reverse only the remaining eight.
+                rpc('InventoryService.reverseItem', {'request':{'sourceItemId':str(item), 'documentDate':date,
+                    'quantity':8, 'handlerName':'联调人员', 'notes':'退料后撤销剩余领料'}})
+                verify_web(port, rpc, viewer, name, issue_id)
         print(f'Completed {base.CHECKS} full business checks.',flush=True)
     finally:
         for p in processes:
             if p.poll() is None:p.terminate();p.wait(timeout=10)
         for name in databases:base.sql(f'DROP DATABASE {name} WITH (FORCE);')
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--receipt-revision-only', action='store_true')
+    main(parser.parse_args().receipt_revision_only)

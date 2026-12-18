@@ -1,6 +1,7 @@
 #include "ui/widgets/StockLineTable.h"
 
 #include "core/SystemProfile.h"
+#include "core/IssueDepartment.h"
 
 #include "ui/widgets/ComboBoxSearch.h"
 
@@ -74,6 +75,18 @@ bool hasMaterialText(const QComboBox *material)
     const QString text = material->currentText().trimmed();
     return !text.isEmpty() && text != QStringLiteral("请选择物料");
 }
+
+int departmentPriority(const QString &issueType, const QString &assignedType, const QString &name)
+{
+    if (!assignedType.isEmpty()) return assignedType == issueType ? 3 : 0;
+    QString department = receivingDepartment(issueType);
+    if (department.endsWith(QStringLiteral("部"))) department.chop(1);
+    if (name.contains(department)) return 2;
+    if (issueType == QStringLiteral("SHLL") && name.contains(QStringLiteral("维修"))) return 1;
+    if (issueType == QStringLiteral("SCLL") &&
+        (name.contains(QStringLiteral("原材料")) || name.contains(QStringLiteral("原料")))) return 1;
+    return 0;
+}
 }
 
 StockLineTable::StockLineTable(QSqlDatabase database, Mode mode, QWidget *parent)
@@ -93,7 +106,7 @@ StockLineTable::StockLineTable(QSqlDatabase database, Mode mode, QWidget *parent
     m_importProductionBomButton = new QPushButton(QStringLiteral("一键导入BOM用料"), this);
     m_importProductionBomButton->setVisible(false);
     m_importProductionBomButton->setToolTip(
-        QStringLiteral("按本次台数带入所选阶段用料，手工模式下带入成品 BOM 的末级物料"));
+        QStringLiteral("按本次台数带入所选生产阶段的用料，可逐行调整实领数量"));
     m_fullScreenButton = new QPushButton(QStringLiteral("全屏显示"), this);
     m_fullScreenButton->setToolTip(QStringLiteral("全屏显示物料明细表，按 Esc 可退出"));
     m_toolbarLayout->addWidget(hint);
@@ -311,7 +324,7 @@ void StockLineTable::addLine()
                         setBatchText(comboAt(currentRow, BatchColumn), QString(), false);
                     }
                     loadUnitUsage(currentRow);
-                    loadWarehouses(currentRow);
+                    loadWarehouses(currentRow, m_issueType.isEmpty());
                 }
             });
     connect(material, &QComboBox::editTextChanged, this,
@@ -399,6 +412,13 @@ bool StockLineTable::setProductionMaterials(
     const QList<QPair<qlonglong, double>> &materials,
     QString *errorMessage)
 {
+    return fillProductionMaterials(materials, {}, errorMessage);
+}
+
+bool StockLineTable::fillProductionMaterials(const QList<QPair<qlonglong, double>> &materials,
+                                            const QHash<qlonglong, double> &remaining,
+                                            QString *errorMessage)
+{
     if (!m_productionUsageMode) {
         if (errorMessage) *errorMessage = QStringLiteral("当前明细表不是生产领料模式。");
         return false;
@@ -425,6 +445,16 @@ bool StockLineTable::setProductionMaterials(
             unitUsage->setValue(productionMaterial.second);
             updateProductionQuantity(row);
         }
+        if (remaining.contains(materialId)) {
+            const double available = m_table->item(row, AvailableColumn)->data(Qt::UserRole).toDouble();
+            if (available <= QuantityTolerance) {
+                m_table->removeRow(row);
+                continue;
+            }
+            auto *quantity = qobject_cast<QDoubleSpinBox *>(m_table->cellWidget(row, QuantityColumn));
+            quantity->setValue(qMin(available, remaining.value(materialId)));
+            quantity->setProperty(ManualIssueQuantityProperty, true);
+        }
     }
     if (!missingMaterial.isEmpty()) {
         m_table->setRowCount(originalRows);
@@ -434,6 +464,12 @@ bool StockLineTable::setProductionMaterials(
             *errorMessage = QStringLiteral("物料 ID %1 已停用或不存在，无法自动生成领料明细。")
                                 .arg(missingMaterial);
         }
+        return false;
+    }
+    if (!remaining.isEmpty() && m_table->rowCount() == originalRows) {
+        m_table->setUpdatesEnabled(true);
+        refreshRowNumbers();
+        if (errorMessage) *errorMessage = QStringLiteral("待领物料暂无可用库存。");
         return false;
     }
     for (int row = originalRows - 1; row >= 0; --row) m_table->removeRow(row);
@@ -446,18 +482,13 @@ bool StockLineTable::setProductionMaterials(
 bool StockLineTable::setProductionRemaining(const QList<ProductionDemand> &materials, QString *errorMessage)
 {
     QList<QPair<qlonglong, double>> usage;
-    for (const auto &d : materials) if (d.remaining() > 0.0000001) usage.append({d.materialId, d.unitUsage});
-    if (!setProductionMaterials(usage, errorMessage)) return false;
-    int row = 0;
+    QHash<qlonglong, double> remaining;
     for (const auto &d : materials) {
-        if (d.remaining() <= 0.0000001) continue;
-        auto *quantity = qobject_cast<QDoubleSpinBox *>(m_table->cellWidget(row++, QuantityColumn));
-        if (quantity) {
-            quantity->setValue(d.remaining());
-            quantity->setProperty(ManualIssueQuantityProperty, true);
-        }
+        if (d.remaining() <= QuantityTolerance) continue;
+        usage.append({d.materialId, d.unitUsage});
+        remaining.insert(d.materialId, d.remaining());
     }
-    return true;
+    return fillProductionMaterials(usage, remaining, errorMessage);
 }
 
 bool StockLineTable::setInboundMaterials(const QList<StockMovementRequest> &materials,
@@ -573,6 +604,13 @@ void StockLineTable::setIssueOptionsMode(bool enabled)
             m_table->cellWidget(row, UnitUsageColumn));
         if (unitUsage) unitUsage->setEnabled(m_productionUsageMode || m_issueOptionsMode);
     }
+}
+
+void StockLineTable::setIssueType(const QString &issueType)
+{
+    if (m_mode != Mode::Outbound || m_issueType == issueType) return;
+    m_issueType = issueType;
+    for (int row = 0; row < m_table->rowCount(); ++row) loadWarehouses(row, false);
 }
 
 void StockLineTable::setKeepEmptyWhenNoRows(bool enabled)
@@ -759,7 +797,7 @@ void StockLineTable::clearLines()
     refreshRowNumbers();
 }
 
-void StockLineTable::loadWarehouses(int row)
+void StockLineTable::loadWarehouses(int row, bool preserveSelection)
 {
     QComboBox *material = comboAt(row, MaterialColumn);
     QComboBox *warehouse = comboAt(row, WarehouseColumn);
@@ -771,6 +809,13 @@ void StockLineTable::loadWarehouses(int row)
     if (m_mode == Mode::Inbound) {
         query.prepare(QStringLiteral(
             "SELECT id,code,name FROM warehouses WHERE is_active=1 ORDER BY code"));
+    } else if (!m_issueType.isEmpty()) {
+        query.prepare(QStringLiteral(
+            "SELECT DISTINCT w.id,w.code,w.name,w.issue_department FROM warehouses w "
+            "JOIN stock_balances s ON s.warehouse_id=w.id "
+            "JOIN locations l ON l.id=s.location_id AND l.warehouse_id=w.id "
+            "WHERE w.is_active=1 AND l.is_active=1 AND s.material_id=? AND s.quantity>0 ORDER BY w.code"));
+        query.addBindValue(material->currentData());
     } else {
         query.prepare(QStringLiteral(
             "SELECT DISTINCT w.id,w.code,w.name FROM warehouses w "
@@ -779,16 +824,23 @@ void StockLineTable::loadWarehouses(int row)
         query.addBindValue(material->currentData());
     }
     query.exec();
+    const qlonglong materialDefault = material->currentData(DefaultWarehouseRole).toLongLong();
+    int suggestedIndex = -1;
+    std::pair<int, bool> highestPriority{-1, false};
     while (query.next()) {
+        const int departmentRank = m_issueType.isEmpty() ? 0
+            : departmentPriority(m_issueType, query.value(3).toString(), query.value(2).toString());
+        const std::pair<int, bool> priority{departmentRank, query.value(0).toLongLong() == materialDefault};
+        if (priority > highestPriority) {
+            highestPriority = priority;
+            suggestedIndex = warehouse->count();
+        }
         warehouse->addItem(QStringLiteral("%1 - %2")
                                .arg(query.value(1).toString(), query.value(2).toString()),
                            query.value(0));
     }
-    QVariant selected = previous;
-    if (!selected.isValid()) selected = material->currentData(DefaultWarehouseRole);
-    const int selectedIndex = warehouse->findData(selected);
-    if (selectedIndex >= 0) warehouse->setCurrentIndex(selectedIndex);
-    else if (warehouse->count() > 0) warehouse->setCurrentIndex(0);
+    const int selectedIndex = preserveSelection ? warehouse->findData(previous) : -1;
+    warehouse->setCurrentIndex(selectedIndex >= 0 ? selectedIndex : suggestedIndex);
     warehouse->blockSignals(false);
     loadLocations(row);
 }
@@ -1050,6 +1102,7 @@ void StockLineTable::updateAvailable(int row)
     double available = 0.0;
     if (query.exec() && query.next()) available = query.value(0).toDouble();
     m_table->item(row, AvailableColumn)->setText(QString::number(available, 'g', 12));
+    m_table->item(row, AvailableColumn)->setData(Qt::UserRole, available);
 
     auto *serialButton = qobject_cast<QPushButton *>(m_table->cellWidget(row, SerialColumn));
     const bool requireSerial = material->currentData(RequireSerialRole).toBool();

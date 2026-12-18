@@ -30,6 +30,7 @@ private slots:
     void editPendingNotice();
     void viewHistoryNotice();
     void recordInspectionResult();
+    void editPendingDisposition();
     void editHistoryResult();
     void cancelSelectedNotice(QTableWidget *table);
     void refreshNotices();
@@ -39,7 +40,8 @@ private:
     qlonglong selectedNoticeId(QTableWidget *table) const;
     qlonglong selectedResultId(QTableWidget *table) const;
     bool editNotice(qlonglong noticeId = 0);
-    void populateTable(QTableWidget *table, const QStringList &statuses);
+    void openResult(qlonglong noticeId, qlonglong resultId, bool dispositionOnly = false);
+    void populatePendingTable();
     void populateResultHistory();
 
     QSqlDatabase m_database;

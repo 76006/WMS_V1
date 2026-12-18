@@ -492,7 +492,7 @@ void MaterialDialog::save()
     if (!m_statusCombo->currentData().toBool() && m_materialId > 0) {
         QSqlQuery stock(m_database);
         stock.prepare(QStringLiteral(
-            "SELECT COALESCE(SUM(quantity),0) FROM stock_balances WHERE material_id=?"));
+            "SELECT COALESCE(SUM(total_quantity),0) FROM stock_with_loans WHERE material_id=?"));
         stock.addBindValue(m_materialId);
         if (!stock.exec() || !stock.next()) {
             showError(QStringLiteral("检查物料库存失败：%1").arg(stock.lastError().text()));

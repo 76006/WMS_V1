@@ -40,9 +40,11 @@ private:
     void refreshRecentDocuments();
     void resetSubmissionToken();
     void refreshProductionStages();
+    void updateStageChoices();
     void refreshStageProgress();
+    void prefillComponent();
     void selectProductionTask();
-    void importStageBom(bool useRemaining);
+    bool importStageBom(bool useRemaining, bool interactive = true);
     double taskPlanQuantity() const;
 
     QSqlDatabase m_database;
@@ -57,9 +59,13 @@ private:
     QLabel *m_stageSummary = nullptr;
     ProductionTask m_task;
     qlonglong m_taskRunId = 0;
+    ProductionIssueHistory m_history;
     double m_savedPlanQuantity = 0;
     QString m_bomFingerprint;
     QDoubleSpinBox *m_issueQuantity = nullptr;
+    QDoubleSpinBox *m_componentQuantity = nullptr;
+    bool m_defaultComponentQuantity = true;
+    QLabel *m_quantityLabel = nullptr;
     QDateEdit *m_dateEdit = nullptr;
     QLineEdit *m_handlerEdit = nullptr;
     QTextEdit *m_notesEdit = nullptr;
@@ -72,5 +78,6 @@ private:
     QPushButton *m_processBomButton = nullptr;
     QPushButton *m_remainingButton = nullptr;
     QTableWidget *m_recentTable = nullptr;
+    QLabel *m_recentHeading = nullptr;
     QString m_submissionToken;
 };

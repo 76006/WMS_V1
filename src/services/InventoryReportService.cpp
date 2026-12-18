@@ -237,6 +237,8 @@ QString InventoryReportService::documentTypeName(const QString &documentType)
     if (type == QStringLiteral("QTRK")) return QStringLiteral("其他入库");
     if (type == QStringLiteral("QC")) return QStringLiteral("期初入库");
     if (type == QStringLiteral("SCLL")) return QStringLiteral("生产领料");
+    if (type == QStringLiteral("MATERIAL_LOAN_OUT")) return QStringLiteral("借料出库");
+    if (type == QStringLiteral("MATERIAL_LOAN_RETURN")) return QStringLiteral("借料归还");
     if (type == QStringLiteral("SHLL")) return QStringLiteral("售后领料");
     if (type == QStringLiteral("YFLL")) return QStringLiteral("研发领料");
     if (type == QStringLiteral("QTLL")) return QStringLiteral("其他领料");

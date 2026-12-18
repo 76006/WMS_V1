@@ -9,12 +9,16 @@ LANGUAGE sql STABLE STRICT AS $$
     SELECT new_id FROM pg_temp.import_ids WHERE tab=t AND old_id=original
 $$;
 -- @statement
--- A pre-v25 document had no unit-count key. Keep its original digest when a
--- snapshot still has no count, so a repeat import preserves later host edits.
+-- Omit values supplied only by later migrations so importing an unchanged old
+-- snapshot again preserves subsequent edits made on the host.
 CREATE FUNCTION pg_temp.source_digest(row_data jsonb) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT AS $$
-    SELECT encode(sha256(convert_to((CASE WHEN row_data->'issue_unit_count'='null'::jsonb
-        THEN row_data-'issue_unit_count' ELSE row_data END)::text,'UTF8')),'hex')
+    SELECT encode(sha256(convert_to((CASE
+        WHEN row_data->'issue_unit_count'='null'::jsonb THEN row_data-'issue_unit_count'
+        WHEN row_data->'refund_quantity'='null'::jsonb
+          OR (row_data ? 'notice_id' AND row_data->'refund_quantity'='0'::jsonb)
+            THEN row_data-'refund_quantity'
+        ELSE row_data END)::text,'UTF8')),'hex')
 $$;
 -- @statement
 DO $$
@@ -168,12 +172,17 @@ BEGIN
         WHERE c.contype='f' AND c.connamespace='wms_business'::regnamespace AND b.attname='id'
     LOOP
         EXECUTE format('UPDATE %I s SET %I=m.new_id FROM import_ids m WHERE m.tab=$1 AND m.old_id=s.%I
-                       AND m.new_id<>m.old_id','incoming_'||fk.child,fk.col,fk.col) USING fk.parent;
+                       AND m.new_id<>m.old_id','incoming_'||fk.child,fk.col,fk.col)
+            USING CASE WHEN fk.parent='material_loans' THEN 'business_documents' ELSE fk.parent END;
     END LOOP;
     FOR t IN SELECT DISTINCT tab FROM import_ids LOOP
         EXECUTE format('UPDATE %I s SET id=m.new_id FROM import_ids m WHERE m.tab=$1 AND m.old_id=s._old_id
             AND m.new_id<>m.old_id','incoming_'||t) USING t;
     END LOOP;
+    -- Result details keep a snapshot and can outlive the original notice item.
+    -- Remap surviving item links so rework/refunds still apply to the right line.
+    UPDATE incoming_inspection_result_items s SET notice_item_id=m.new_id FROM import_ids m
+      WHERE m.tab='inspection_notice_items' AND m.old_id=s.notice_item_id AND m.new_id<>m.old_id;
     -- These links are polymorphic and therefore have no declared foreign key.
     UPDATE incoming_attachments s SET business_id=m.new_id FROM import_ids m
       WHERE m.tab=CASE s.business_type WHEN 'inspection_notice' THEN 'inspection_notices'
@@ -205,6 +214,12 @@ BEGIN
     PERFORM pg_temp.rename_collisions('material_categories','name','物料分类名称');
     PERFORM pg_temp.rename_collisions('business_documents','document_no','单号');
     PERFORM pg_temp.rename_collisions('business_documents','submission_token','单据提交编号');
+    PERFORM pg_temp.rename_collisions('material_loan_renewals','submission_token','续借提交编号');
+    IF EXISTS(SELECT 1 FROM incoming_material_loans s JOIN material_loans d USING(id)
+              WHERE NOT s._skip AND d.return_document_id IS NOT NULL
+              AND d.return_document_id IS DISTINCT FROM s.return_document_id) THEN
+        RAISE EXCEPTION '主机已办理借料归还，旧库的归还状态与主机冲突。请核对两边的借料记录。';
+    END IF;
     -- A v24 host could rename this run because a *different* product used the
     -- same batch. Keep that assigned name when a later source adds documents/SNs.
     UPDATE incoming_production_runs s SET batch_no=d.batch_no FROM production_runs d

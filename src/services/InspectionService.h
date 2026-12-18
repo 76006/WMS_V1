@@ -23,6 +23,8 @@ struct InspectionNoticeLine
     double qualifiedQuantity = 0.0;
     double unqualifiedQuantity = 0.0;
     double inboundQuantity = 0.0;
+    double refundQuantity = 0.0;
+    bool dispositionPending = false;
 };
 
 struct InspectionNoticeDraft
@@ -42,6 +44,7 @@ struct InspectionNoticeLineResult
     qlonglong itemId = 0;
     double qualifiedQuantity = 0.0;
     double unqualifiedQuantity = 0.0;
+    double refundQuantity = 0.0;
 };
 
 struct InspectionNoticeResult
@@ -72,6 +75,8 @@ struct InspectionResultRecord
     int lineCount = 0;
     double qualifiedQuantity = 0.0;
     double unqualifiedQuantity = 0.0;
+    double refundQuantity = 0.0;
+    double undisposedQuantity = 0.0;
     QList<InspectionNoticeLine> lines;
 };
 
@@ -115,6 +120,7 @@ struct InspectionNotice
     double qualifiedQuantity = 0.0;
     double unqualifiedQuantity = 0.0;
     double inboundQuantity = 0.0;
+    double refundQuantity = 0.0;
     QList<InspectionNoticeLine> lines;
 };
 

@@ -2,6 +2,7 @@
 #include "core/SystemProfile.h"
 #include "network/RemoteBackend.h"
 #include "services/UserService.h"
+#include "services/InspectionStatus.h"
 #include <QCheckBox>
 #include <QDateTime>
 #include <QDialog>
@@ -14,6 +15,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QInputDialog>
+#include <QJsonArray>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
@@ -69,6 +71,11 @@ SystemSettingsPage::SystemSettingsPage(QSqlDatabase database, Session session,
     auto *change = new QPushButton(QStringLiteral("修改密码"), panel);
     change->setProperty("primary", true);
     layout->addWidget(change, 0, Qt::AlignRight);
+    if (m_session.isAdministrator() && RemoteBackend::isRemote(m_database)) {
+        auto *web = new QPushButton(QStringLiteral("网页权限管理"), panel);
+        layout->addWidget(web, 0, Qt::AlignRight);
+        connect(web, &QPushButton::clicked, this, &SystemSettingsPage::editWebPermissions);
+    }
     root->addWidget(panel);
 
     auto *numberPanel = new QFrame(this);
@@ -119,6 +126,93 @@ SystemSettingsPage::SystemSettingsPage(QSqlDatabase database, Session session,
     connect(change, &QPushButton::clicked, this, &SystemSettingsPage::changePassword);
     connect(saveRules, &QPushButton::clicked, this, &SystemSettingsPage::saveNumberRules);
     loadNumberRules();
+}
+
+void SystemSettingsPage::editWebPermissions()
+{
+    QString error;
+    const auto settings = RemoteBackend::rpc(m_database, "WebPermissions.read", {}, &error);
+    const auto modules = settings.value("modules").toArray();
+    if (!error.isEmpty() || modules.isEmpty()) {
+        QMessageBox::warning(this, "网页权限管理", error.isEmpty() ? "请更新主机后台。" : error);
+        return;
+    }
+    QDialog dialog(this);
+    dialog.setWindowTitle(SystemProfile::displayName() + " · 网页权限管理");
+    dialog.resize(690, 700);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *note = new QLabel("局域网访客共享以下权限。关闭查看会同时关闭详情和导出。\n"
+                            "关闭详情后只能导出列表。网页始终只读。", &dialog);
+    note->setWordWrap(true);
+    layout->addWidget(note);
+    auto *table = new QTableWidget(modules.size(), 4, &dialog);
+    table->setHorizontalHeaderLabels({"功能模块", "查看", "详情", "导出"});
+    table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionMode(QAbstractItemView::NoSelection);
+    layout->addWidget(table);
+    const QStringList fields{"view", "detail", "export"};
+    auto check = [table](int row, int col) {
+        return qobject_cast<QCheckBox *>(table->cellWidget(row, col));
+    };
+    for (int row = 0; row < modules.size(); ++row) {
+        const auto module = modules.at(row).toObject();
+        const auto name = module.value("name").toString();
+        table->setItem(row, 0, new QTableWidgetItem(name));
+        for (int col = 1; col <= 3; ++col) {
+            auto *box = new QCheckBox(table);
+            box->setAccessibleName(name + table->horizontalHeaderItem(col)->text());
+            box->setChecked(module.value(fields.at(col - 1)).toBool());
+            box->setEnabled(col == 1 || module.value("view").toBool());
+            table->setCellWidget(row, col, box);
+        }
+        connect(check(row, 1), &QCheckBox::toggled, &dialog, [check, row](bool on) {
+            for (int col : {2, 3}) {
+                if (!on) check(row, col)->setChecked(false);
+                check(row, col)->setEnabled(on);
+            }
+        });
+    }
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Save)->setText("保存");
+    buttons->button(QDialogButtonBox::Cancel)->setText("取消");
+    const QStringList actions{"全部开启", "全部关闭", "恢复默认"};
+    for (int i = 0; i < actions.size(); ++i) {
+        auto *button = buttons->addButton(actions.at(i), QDialogButtonBox::ActionRole);
+        connect(button, &QPushButton::clicked, &dialog, [check, modules, i] {
+            for (int row = 0; row < modules.size(); ++row) {
+                const bool on = i == 0 || (i == 2 && modules.at(row).toObject().value("defaultOpen").toBool());
+                for (int col = 1; col <= 3; ++col) check(row, col)->setChecked(on);
+            }
+        });
+    }
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        QJsonObject flags;
+        QStringList names;
+        for (int row = 0; row < modules.size(); ++row) {
+            const auto module = modules.at(row).toObject();
+            QJsonObject item;
+            for (int col = 1; col <= 3; ++col)
+                item.insert(fields.at(col - 1), check(row, col)->isChecked());
+            flags.insert(module.value("key").toString(), item);
+            if (check(row, 1)->isChecked()) names.append(module.value("name").toString());
+        }
+        const QString summary = names.isEmpty() ? "将关闭所有网页查询。" :
+            "将向所有局域网访客开放以下模块\n" + names.join("、");
+        if (QMessageBox::question(&dialog, "保存网页权限", SystemProfile::displayName() + "\n" +
+                summary + "\n确认保存并立即生效？") != QMessageBox::Yes) return;
+        RemoteBackend::rpc(m_database, "WebPermissions.save",
+                           {{"version", settings.value("version")}, {"permissions", flags}}, &error);
+        if (!error.isEmpty()) {
+            QMessageBox::warning(&dialog, "保存失败", error);
+            return;
+        }
+        dialog.accept();
+    });
+    dialog.exec();
 }
 
 void SystemSettingsPage::clearBusinessData()
@@ -283,10 +377,11 @@ void SystemSettingsPage::clearBusinessData()
                 "UPDATE inspection_notices SET linked_document_id=NULL WHERE linked_document_id IS NOT NULL"));
         } else {
             ok = ok && execute(QStringLiteral(
-                "UPDATE inspection_notices SET linked_document_id=NULL,status="
-                "CASE inspection_result WHEN 'QUALIFIED' THEN 'QUALIFIED' "
-                "WHEN 'UNQUALIFIED' THEN 'UNQUALIFIED' ELSE 'PENDING' END "
-                "WHERE linked_document_id IS NOT NULL"));
+                "UPDATE inspection_notice_items SET inbound_quantity=0 WHERE notice_id IN "
+                "(SELECT id FROM inspection_notices WHERE linked_document_id IS NOT NULL)"));
+            ok = ok && execute(QStringLiteral(
+                "UPDATE inspection_notices SET linked_document_id=NULL,status=%1 "
+                "WHERE linked_document_id IS NOT NULL").arg(inspectionNoticeStatusSql()));
         }
     }
     if (clearInspections) {
@@ -304,6 +399,8 @@ void SystemSettingsPage::clearBusinessData()
         ok = ok && execute(QStringLiteral("UPDATE business_document_items SET source_item_id=NULL"));
         ok = ok && execute(QStringLiteral("UPDATE business_documents SET source_document_id=NULL"));
         ok = ok && execute(QStringLiteral("DELETE FROM inventory_ledger_serials"));
+        ok = ok && execute(QStringLiteral("DELETE FROM material_loan_renewals"));
+        ok = ok && execute(QStringLiteral("DELETE FROM material_loans"));
         ok = ok && execute(QStringLiteral("DELETE FROM inventory_count_items"));
         ok = ok && execute(QStringLiteral("DELETE FROM inventory_counts"));
         ok = ok && execute(QStringLiteral("DELETE FROM inventory_ledger"));

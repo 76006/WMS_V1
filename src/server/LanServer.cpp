@@ -1,4 +1,7 @@
 #include "server/LanServer.h"
+#include "server/WebApi.h"
+#include "server/WebData.h"
+#include "server/WebPermissions.h"
 #include "core/PasswordHasher.h"
 
 #include <QCryptographicHash>
@@ -46,6 +49,7 @@ LanServer::LanServer(LanDatabase &database) : m_database(database)
         response.setHeader("X-Content-Type-Options", "nosniff");
         return std::move(response);
     });
+    registerWebApi(m_http, m_database);
     m_http.route("/health", QHttpServerRequest::Method::Get, [this] {
         if (!m_database.ready()) return error(Status::ServiceUnavailable, QStringLiteral("数据库暂时不可用"));
         return QHttpServerResponse(QJsonObject{{"status", "ok"}, {"apiVersion", 1},
@@ -76,6 +80,8 @@ LanServer::LanServer(LanDatabase &database) : m_database(database)
 QHttpServerResponse LanServer::stockFilters()
 {
     if (!m_database.ready()) return error(Status::ServiceUnavailable, QStringLiteral("库存数据库暂时不可用"));
+    if (!WebPermissions::read(m_database.connection()).flags.value("stock").toObject().value("view").toBool())
+        return error(Status::Forbidden, "库存查询未开放");
     const QList<QPair<QString, QString>> lists = {
         {"categories", "SELECT id,name FROM wms_business.material_categories ORDER BY sort_order,name"},
         {"modules", moduleRoots + "SELECT module_id,label,product FROM roots ORDER BY product,ordinal"},
@@ -100,18 +106,10 @@ QHttpServerResponse LanServer::stockFilters()
     return QHttpServerResponse(result);
 }
 
-QHttpServerResponse LanServer::publicStock(const QHttpServerRequest &request)
+WebResult webStock(const WebRequest &r)
 {
-    const auto params = request.query();
-    QString term = params.queryItemValue("q", QUrl::FullyDecoded).trimmed();
-    bool valid = true;
-    const int offset = params.hasQueryItem("offset") ? params.queryItemValue("offset").toInt(&valid) : 0;
-    constexpr int pageSize = 40;
-    if (!valid || offset < 0 || term.size() > 200)
-        return error(Status::BadRequest, QStringLiteral("查询条件无效"));
-    if (!m_database.ready())
-        return error(Status::ServiceUnavailable, QStringLiteral("库存数据库暂时不可用"));
-
+    const auto &params = r.query;
+    const QString term = r.param("q");
     QString sql = moduleRoots + QStringLiteral(R"SQL(
         , tree AS (
             SELECT module_id,label,node FROM roots
@@ -126,15 +124,17 @@ QHttpServerResponse LanServer::publicStock(const QHttpServerRequest &request)
             GROUP BY upper(trim(node->>'code'))
         )
     )SQL") + QStringLiteral(
-        "SELECT m.code, m.name, m.specification, w.name, l.code, s.batch_no, s.quantity::text, m.unit, "
-        "coalesce(c.name,'未分类'), coalesce(mb.labels,'未分模块'),l.name "
-        "FROM wms_business.stock_balances s "
+        "SELECT s.id AS _id, m.id AS _material, m.code AS 物料编码, m.name AS 物料名称, "
+        "m.specification AS 规格型号, w.name AS 仓库, l.code AS 库位, s.batch_no AS 库存批次, "
+        "s.quantity::text AS 在库可用, s.loaned_quantity::text AS 借出未还, s.total_quantity::text AS 库存合计, "
+        "m.unit AS 单位, coalesce(c.name,'未分类') AS 物料分类, coalesce(mb.labels,'未分模块') AS 工艺模块, "
+        "l.name AS 库位名称 FROM wms_business.stock_with_loans s "
         "JOIN wms_business.materials m ON m.id=s.material_id "
         "LEFT JOIN wms_business.material_categories c ON c.id=m.category_id "
         "LEFT JOIN membership mb ON mb.code=upper(m.code::text) "
         "JOIN wms_business.warehouses w ON w.id=s.warehouse_id "
         "JOIN wms_business.locations l ON l.id=s.location_id "
-        "WHERE s.quantity>0 AND m.is_active=1 ");
+        "WHERE s.total_quantity>0 AND m.is_active=1 ");
     QVariantList filters;
     const QList<QPair<QString, QString>> idFilters = {
         {"category", "coalesce(m.category_id,0)"}, {"warehouse", "w.id"}, {"location", "l.id"}
@@ -143,7 +143,7 @@ QHttpServerResponse LanServer::publicStock(const QHttpServerRequest &request)
         if (!params.hasQueryItem(filter.first)) continue;
         bool ok;
         const auto id = params.queryItemValue(filter.first).toLongLong(&ok);
-        if (!ok || id < 0) return error(Status::BadRequest, QStringLiteral("筛选条件无效"));
+        if (!ok || id < 0) return {{}, false, QStringLiteral("筛选条件无效"), 400};
         sql += "AND " + filter.second + "=? ";
         filters.append(id);
     }
@@ -151,36 +151,69 @@ QHttpServerResponse LanServer::publicStock(const QHttpServerRequest &request)
     if (module == "none") {
         sql += "AND mb.ids IS NULL ";
     } else if (!module.isEmpty()) {
-        if (module.size() != 32) return error(Status::BadRequest, QStringLiteral("模块参数无效"));
+        if (module.size() != 32) return {{}, false, QStringLiteral("模块参数无效"), 400};
         sql += "AND ?=ANY(mb.ids) ";
         filters.append(module);
     }
-    if (!term.isEmpty())
+    if (!term.isEmpty()) {
         sql += QStringLiteral("AND (m.code::text ILIKE ? OR m.name ILIKE ? OR m.specification ILIKE ? "
                               "OR w.name ILIKE ? OR l.code::text ILIKE ? OR l.name ILIKE ? OR s.batch_no ILIKE ?) ");
-    sql += QStringLiteral("ORDER BY m.code, w.code, l.code, s.batch_no, s.id LIMIT ? OFFSET ?");
-    QSqlQuery query(m_database.connection());
-    query.prepare(sql);
-    for (const auto &value : filters) query.addBindValue(value);
-    if (!term.isEmpty()) {
-        term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
-        const QString pattern = '%' + term + '%';
-        for (int i = 0; i < 7; ++i) query.addBindValue(pattern);
+        const QString pattern = webPattern(term);
+        for (int i = 0; i < 7; ++i) filters.append(pattern);
     }
-    query.addBindValue(pageSize + 1);
-    query.addBindValue(offset);
-    if (!query.exec()) return error(Status::ServiceUnavailable, QStringLiteral("库存查询失败"));
+    if (!r.id.isEmpty()) {
+        sql += "AND s.id=? ";
+        filters.append(r.id.toLongLong());
+    }
+    sql += "ORDER BY m.code, w.code, l.code, s.batch_no, s.id";
+    WebResult result;
+    WebTable table;
+    table.name = "库存查询";
+    if (!webQuery(r, sql, filters, table, result, true)) return result;
+    for (int i = 0; i < table.rows.size(); ++i) {
+        auto &row = table.rows[i];
+        if (r.exporting) {
+            for (int col : {6,7,8}) row[col] = row.at(col).toDouble();
+            continue;
+        }
+        auto &meta = table.meta[i];
+        QJsonArray links;
+        if (r.canDetail("materials"))
+            links.append(QJsonObject{{"label","物料档案"},{"key","materials"},{"id",meta.value("material")}});
+        if (r.canView("ledger"))
+            links.append(QJsonObject{{"label","库存流水"},{"key","ledger"},
+                {"filters",QJsonObject{{"stockId", meta.value("id")}}}});
+        meta = {{"id",meta.value("id")},{"links",links}};
+    }
+    result.tables.append(std::move(table));
+    return result;
+}
 
-    const QStringList keys = {"code", "name", "spec", "warehouse", "location", "batch", "quantity", "unit",
-                              "category", "modules", "locationName"};
+QHttpServerResponse LanServer::publicStock(const QHttpServerRequest &request)
+{
+    WebRequest r;
+    r.db = m_database.connection();
+    r.key = "stock";
+    r.query = request.query();
+    bool ok = true;
+    if (r.query.hasQueryItem("offset")) r.offset = r.param("offset").toInt(&ok);
+    if (!ok || r.offset < 0 || r.param("q").size() > 200)
+        return error(Status::BadRequest, QStringLiteral("查询条件无效"));
+    if (!m_database.ready()) return error(Status::ServiceUnavailable, QStringLiteral("库存数据库暂时不可用"));
+    r.permissions = WebPermissions::read(r.db).flags;
+    if (!r.canView("stock")) return error(Status::Forbidden, "库存查询未开放");
+    const auto result = webStock(r);
+    if (!result.error.isEmpty()) return error(static_cast<Status>(result.status), result.error);
+    const QStringList keys = {"code","name","spec","warehouse","location","batch","quantity","loanedQuantity",
+                              "totalQuantity","unit","category","modules","locationName"};
     QJsonArray items;
-    while (items.size() < pageSize && query.next()) {
+    for (const auto &row : result.tables.first().rows) {
         QJsonObject item;
-        for (int i = 0; i < keys.size(); ++i) item.insert(keys[i], query.value(i).toString());
+        for (int i = 0; i < keys.size(); ++i) item.insert(keys[i], row.at(i).toString());
         items.append(item);
     }
-    return QHttpServerResponse(QJsonObject{{"items", items}, {"hasMore", query.next()},
-        {"pageSize", pageSize}, {"fetchedAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}});
+    return QHttpServerResponse(QJsonObject{{"items",items},{"hasMore",result.hasMore},{"pageSize",WebPageSize},
+        {"fetchedAt",QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}});
 }
 
 void LanServer::prune()

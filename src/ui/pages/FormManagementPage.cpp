@@ -44,6 +44,7 @@ QString formTitle(const QString &code)
     if (code == QStringLiteral("rawInbound")) return QStringLiteral("原材料入库单");
     if (code == QStringLiteral("productionIssue")) return QStringLiteral("领料单");
     if (code == QStringLiteral("finishedInbound")) return QStringLiteral("成品入库单");
+    if (code == QStringLiteral("semiFinishedInbound")) return QStringLiteral("半成品入库单");
     if (code == QStringLiteral("stockOutbound")) return QStringLiteral("出库单");
     if (code == QStringLiteral("deliveryConfirmation")) return QStringLiteral("送货确认单");
     return code.isEmpty() ? QStringLiteral("其他表单") : code;

@@ -1,5 +1,8 @@
 #include "ui/pages/WarehousePage.h"
 
+#include "core/IssueDepartment.h"
+
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDateTime>
@@ -19,6 +22,17 @@
 #include <QVBoxLayout>
 
 #include <utility>
+
+namespace {
+QString loanRemovalError(QSqlDatabase db, const QString &column, qlonglong id)
+{
+    QSqlQuery query(db);
+    query.prepare("SELECT 1 FROM stock_with_loans WHERE " + column + "=? AND loaned_quantity>0 LIMIT 1");
+    query.addBindValue(id);
+    if (!query.exec()) return query.lastError().text();
+    return query.next() ? QStringLiteral("此处有借出未还的物料，请先登记归还。") : QString();
+}
+}
 
 WarehousePage::WarehousePage(QSqlDatabase database, Session session, QWidget *parent)
     : QWidget(parent), m_database(std::move(database)), m_session(std::move(session))
@@ -60,10 +74,10 @@ WarehousePage::WarehousePage(QSqlDatabase database, Session session, QWidget *pa
     auto *layout = new QHBoxLayout(panel);
     layout->setContentsMargins(12, 12, 12, 12);
     m_warehouseTable = new QTableWidget(panel);
-    m_warehouseTable->setColumnCount(5);
+    m_warehouseTable->setColumnCount(6);
     m_warehouseTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("仓库编码"),
                                                   QStringLiteral("仓库名称"), QStringLiteral("备注"),
-                                                  QStringLiteral("状态")});
+                                                  QStringLiteral("状态"), QStringLiteral("领料部门")});
     m_locationTable = new QTableWidget(panel);
     m_locationTable->setColumnCount(5);
     m_locationTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("库位编码"),
@@ -101,7 +115,8 @@ void WarehousePage::refresh()
     const qlonglong previous = selectedWarehouseId();
     m_warehouseTable->setRowCount(0);
     QSqlQuery query(m_database);
-    query.exec(QStringLiteral("SELECT id, code, name, notes, CASE is_active WHEN 1 THEN '启用' ELSE '停用' END FROM warehouses ORDER BY is_active DESC, code"));
+    query.exec(QStringLiteral("SELECT id,code,name,notes,CASE is_active WHEN 1 THEN '启用' ELSE '停用' END,"
+                              "issue_department FROM warehouses ORDER BY is_active DESC,code"));
     int selectRow = -1;
     while (query.next()) {
         const int row = m_warehouseTable->rowCount();
@@ -109,6 +124,11 @@ void WarehousePage::refresh()
         for (int column = 0; column < 5; ++column) {
             m_warehouseTable->setItem(row, column, new QTableWidgetItem(query.value(column).toString()));
         }
+        const QString department = query.value(5).toString();
+        auto *departmentItem = new QTableWidgetItem(department.isEmpty() ? QStringLiteral("按仓库名称匹配")
+                                                                          : receivingDepartment(department));
+        departmentItem->setData(Qt::UserRole, department);
+        m_warehouseTable->setItem(row, 5, departmentItem);
         if (query.value(0).toLongLong() == previous) selectRow = row;
     }
     m_warehouseTable->resizeColumnsToContents();
@@ -157,7 +177,8 @@ qlonglong WarehousePage::selectedLocationId() const
 }
 
 bool WarehousePage::promptCodeAndName(const QString &title, QString *code, QString *name,
-                                      const QString &initialCode, const QString &initialName)
+                                      const QString &initialCode, const QString &initialName,
+                                      QString *issueDepartment)
 {
     QDialog dialog(this);
     dialog.setWindowTitle(title);
@@ -170,6 +191,16 @@ bool WarehousePage::promptCodeAndName(const QString &title, QString *code, QStri
     nameEdit->setText(initialName);
     form->addRow(QStringLiteral("编码 *"), codeEdit);
     form->addRow(QStringLiteral("名称"), nameEdit);
+    QComboBox *departmentCombo = nullptr;
+    if (issueDepartment) {
+        departmentCombo = new QComboBox(&dialog);
+        departmentCombo->addItem(QStringLiteral("按仓库名称匹配"), QStringLiteral(""));
+        for (const QString &type : {QStringLiteral("SCLL"), QStringLiteral("SHLL"),
+                                    QStringLiteral("YFLL"), QStringLiteral("QTLL")})
+            departmentCombo->addItem(receivingDepartment(type), type);
+        departmentCombo->setCurrentIndex(qMax(0, departmentCombo->findData(*issueDepartment)));
+        form->addRow(QStringLiteral("领料部门"), departmentCombo);
+    }
     root->addLayout(form);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
     buttons->button(QDialogButtonBox::Save)->setText(QStringLiteral("保存"));
@@ -181,6 +212,7 @@ bool WarehousePage::promptCodeAndName(const QString &title, QString *code, QStri
     if (dialog.exec() != QDialog::Accepted) return false;
     *code = codeEdit->text().trimmed().toUpper();
     *name = nameEdit->text().trimmed();
+    if (departmentCombo) *issueDepartment = departmentCombo->currentData().toString();
     if (code->isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("资料不完整"), QStringLiteral("编码不能为空。"));
         return false;
@@ -192,15 +224,17 @@ void WarehousePage::addWarehouse()
 {
     QString code;
     QString name;
-    if (!promptCodeAndName(QStringLiteral("新增仓库"), &code, &name)) return;
+    QString department;
+    if (!promptCodeAndName(QStringLiteral("新增仓库"), &code, &name, {}, {}, &department)) return;
     if (name.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("资料不完整"), QStringLiteral("仓库名称不能为空。"));
         return;
     }
     QSqlQuery query(m_database);
-    query.prepare(QStringLiteral("INSERT INTO warehouses(code, name) VALUES(?, ?)"));
+    query.prepare(QStringLiteral("INSERT INTO warehouses(code,name,issue_department) VALUES(?,?,?)"));
     query.addBindValue(code);
     query.addBindValue(name);
+    query.addBindValue(department);
     if (!query.exec()) {
         QMessageBox::warning(this, QStringLiteral("保存失败"),
                              QStringLiteral("仓库编码或名称可能重复。\n%1").arg(query.lastError().text()));
@@ -244,17 +278,19 @@ void WarehousePage::editWarehouse()
     if (row < 0) return;
     QString code;
     QString name;
+    QString department = m_warehouseTable->item(row, 5)->data(Qt::UserRole).toString();
     if (!promptCodeAndName(QStringLiteral("编辑仓库"), &code, &name,
                            m_warehouseTable->item(row, 1)->text(),
-                           m_warehouseTable->item(row, 2)->text())) return;
+                           m_warehouseTable->item(row, 2)->text(), &department)) return;
     if (name.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("资料不完整"), QStringLiteral("仓库名称不能为空。"));
         return;
     }
     QSqlQuery query(m_database);
-    query.prepare(QStringLiteral("UPDATE warehouses SET code=?,name=?,updated_at=? WHERE id=?"));
+    query.prepare(QStringLiteral("UPDATE warehouses SET code=?,name=?,issue_department=?,updated_at=? WHERE id=?"));
     query.addBindValue(code);
     query.addBindValue(name);
+    query.addBindValue(department);
     query.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
     query.addBindValue(selectedWarehouseId());
     if (!query.exec()) {
@@ -301,7 +337,7 @@ void WarehousePage::toggleWarehouse()
     const bool active = m_warehouseTable->item(row, 4)->text() == QStringLiteral("启用");
     if (active) {
         QSqlQuery stock(m_database);
-        stock.prepare(QStringLiteral("SELECT COALESCE(SUM(quantity),0) FROM stock_balances WHERE warehouse_id=?"));
+        stock.prepare(QStringLiteral("SELECT COALESCE(SUM(total_quantity),0) FROM stock_with_loans WHERE warehouse_id=?"));
         stock.addBindValue(id);
         if (stock.exec() && stock.next() && stock.value(0).toDouble() > 0.0000001) {
             QMessageBox::warning(this, QStringLiteral("无法停用"), QStringLiteral("该仓库仍有库存，请先调拨或出库。"));
@@ -343,7 +379,7 @@ void WarehousePage::toggleLocation()
     const bool active = m_locationTable->item(row, 4)->text() == QStringLiteral("启用");
     if (active) {
         QSqlQuery stock(m_database);
-        stock.prepare(QStringLiteral("SELECT COALESCE(SUM(quantity),0) FROM stock_balances WHERE location_id=?"));
+        stock.prepare(QStringLiteral("SELECT COALESCE(SUM(total_quantity),0) FROM stock_with_loans WHERE location_id=?"));
         stock.addBindValue(id);
         if (stock.exec() && stock.next() && stock.value(0).toDouble() > 0.0000001) {
             QMessageBox::warning(this, QStringLiteral("无法停用"), QStringLiteral("该库位仍有库存，请先调拨或出库。"));
@@ -392,6 +428,12 @@ void WarehousePage::deleteWarehouse()
     }
     QSqlQuery query(m_database);
     const QString now = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
+    const QString loanError = loanRemovalError(m_database, QStringLiteral("warehouse_id"), warehouseId);
+    if (!loanError.isEmpty()) {
+        m_database.rollback();
+        QMessageBox::warning(this, QStringLiteral("无法删除仓库"), loanError);
+        return;
+    }
     auto execute = [&query](const QString &sql, const QVariantList &values = {}) {
         query.prepare(sql);
         for (const QVariant &value : values) query.addBindValue(value);
@@ -518,6 +560,12 @@ void WarehousePage::deleteLocation()
         return;
     }
     QSqlQuery query(m_database);
+    const QString loanError = loanRemovalError(m_database, QStringLiteral("location_id"), locationId);
+    if (!loanError.isEmpty()) {
+        m_database.rollback();
+        QMessageBox::warning(this, QStringLiteral("无法删除库位"), loanError);
+        return;
+    }
     auto execute = [&query](const QString &sql, const QVariantList &values = {}) {
         query.prepare(sql);
         for (const QVariant &value : values) query.addBindValue(value);

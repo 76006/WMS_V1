@@ -1,4 +1,5 @@
 """Exercise a first install from the release ZIP under a Chinese Windows path."""
+import io
 import json
 import os
 from pathlib import Path
@@ -105,11 +106,26 @@ def test_release(work):
                         time.sleep(0.15)
                 else:
                     raise RuntimeError("Health check timed out")
+                with http.open(url + "/", timeout=10) as response:
+                    assert b"/web/menu" in response.read()
+                with http.open(url + "/web/menu", timeout=10) as response:
+                    menu = json.load(response)["modules"]
+                    assert len(menu) == 20 and sum(m["view"] for m in menu) == 18
+                with http.open(url + "/web/list?key=stock", timeout=10) as response:
+                    assert json.load(response)["tables"][0]["rows"] == []
+                # Use only the runtime from the ZIP and a minimal PATH, with no development tools.
+                seed = ("INSERT INTO wms_business.materials(code,name,unit,category_id) "
+                        "SELECT '0001','Packing test','pc',id FROM wms_business.material_categories WHERE code='RAW';")
+                run([pg_bin / "psql.exe", "-X", "-w", "-h", "127.0.0.1", "-p", pg_port, "-U", role,
+                     "-d", role, "-v", "ON_ERROR_STOP=1"], env, seed.encode("ascii"))
+                with http.open(url + "/web/export?key=materials", timeout=50) as response:
+                    with ZipFile(io.BytesIO(response.read())) as book:
+                        assert b"0001" in book.read("xl/worksheets/sheet1.xml")
                 body = json.dumps({"product": profile, "username": "admin", "password": "123456"}).encode()
                 request = urllib.request.Request(url + "/api/v1/login", body, {"Content-Type": "application/json"})
                 with http.open(request, timeout=10) as response:
                     assert json.load(response)["token"]
-                print(profile, "fresh database, health and login OK", flush=True)
+                print(profile, "fresh database, health, anonymous web menu, stock, Excel and login OK", flush=True)
             finally:
                 if app.poll() is None:
                     app.terminate()

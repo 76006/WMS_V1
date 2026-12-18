@@ -17,6 +17,7 @@ class InventoryReportPage;
 class InventoryCountPage;
 class InspectionPage;
 class LedgerPage;
+class LoanPage;
 class MaterialPage;
 class ProductionIssuePage;
 class ProductionReturnPage;
@@ -73,6 +74,7 @@ private:
     InventoryPage *m_inventoryPage = nullptr;
     InventoryReportPage *m_inventoryReportPage = nullptr;
     LedgerPage *m_ledgerPage = nullptr;
+    LoanPage *m_loanPage = nullptr;
     BatchTracePage *m_batchTracePage = nullptr;
     SerialTracePage *m_serialTracePage = nullptr;
     AttachmentPage *m_attachmentPage = nullptr;

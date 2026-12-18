@@ -4,6 +4,7 @@
 #include "database/SchemaMigrator.h"
 #include "ui/LoginDialog.h"
 #include "ui/MainWindow.h"
+#include "ui/widgets/ComboBoxSizing.h"
 #include "network/NetworkWindow.h"
 
 #include <QAbstractItemView>
@@ -129,6 +130,7 @@ int main(int argc, char *argv[])
 {
     QtWebView::initialize();
     QApplication application(argc, argv);
+    ComboBoxSizing::install(application);
     TableWheelFilter tableWheelFilter(&application);
     application.installEventFilter(&tableWheelFilter);
     QCoreApplication::setOrganizationName(SystemProfile::organizationName());

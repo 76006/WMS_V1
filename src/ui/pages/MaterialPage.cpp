@@ -53,6 +53,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSqlQueryModel>
+#include <QStandardItemModel>
 #include <QTableView>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -286,7 +287,8 @@ MaterialPage::MaterialPage(QSqlDatabase database, Session session, QWidget *pare
     panelLayout->addLayout(listHeader);
     m_table = new QTableView(panel);
     m_model = new QSqlQueryModel(this);
-    m_table->setModel(m_model);
+    m_catalogModel = new QStandardItemModel(this);
+    m_table->setModel(m_catalogModel);
     m_table->setAlternatingRowColors(true);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -394,8 +396,11 @@ MaterialPage::MaterialPage(QSqlDatabase database, Session session, QWidget *pare
         materialJson->setVisible(index == 0);
         processJson->setVisible(processView());
         bomSelectorLabel->setText(processView() ? QStringLiteral("工艺BOM") : QStringLiteral("成品BOM"));
-        if (index != 2) refreshBomTree();
+        refresh();
+        updateMaterialActions();
     });
+    connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, &MaterialPage::updateMaterialActions);
 
     connect(searchButton, &QPushButton::clicked, this, &MaterialPage::refresh);
     connect(m_searchEdit, &QLineEdit::returnPressed, this, &MaterialPage::refresh);
@@ -422,7 +427,7 @@ MaterialPage::MaterialPage(QSqlDatabase database, Session session, QWidget *pare
     connect(expandButton, &QPushButton::clicked, m_bomTree, &QTreeWidget::expandAll);
     connect(collapseButton, &QPushButton::clicked, m_bomTree, &QTreeWidget::collapseAll);
     connect(m_table, &QTableView::doubleClicked, this, [this] {
-        if (m_session.canManageMaterials()) editMaterial();
+        if (m_editButton->isEnabled()) editMaterial();
     });
     connect(m_bomTree, &QTreeWidget::itemDoubleClicked, this,
             [this](QTreeWidgetItem *row, int) {
@@ -447,9 +452,10 @@ void MaterialPage::loadCategories()
     m_categoryCombo->addItem(QStringLiteral("全部分类"), QVariant());
     QSqlQuery query(m_database);
     query.exec(QStringLiteral(
-        "SELECT id, name FROM material_categories WHERE is_active=1 ORDER BY sort_order, name"));
+        "SELECT id, name, code FROM material_categories WHERE is_active=1 ORDER BY sort_order, name"));
     while (query.next()) {
         m_categoryCombo->addItem(query.value(1).toString(), query.value(0));
+        m_categoryCombo->setItemData(m_categoryCombo->count() - 1, query.value(2), Qt::UserRole + 1);
     }
     const int index = m_categoryCombo->findData(current);
     m_categoryCombo->setCurrentIndex(index >= 0 ? index : 0);
@@ -458,7 +464,13 @@ void MaterialPage::loadCategories()
 
 void MaterialPage::refresh()
 {
-    const QString keyword = QStringLiteral("%%1%").arg(m_searchEdit->text().trimmed());
+    if (m_viewTabs->currentIndex() != 2) {
+        refreshBomProducts();
+        return;
+    }
+    const bool processList = m_categoryCombo->currentData(Qt::UserRole + 1).toString() == QStringLiteral("SEMI");
+    const QString keyword = processList ? QStringLiteral("%")
+        : QStringLiteral("%%1%").arg(m_searchEdit->text().trimmed());
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
         "SELECT m.id, m.code, m.name, m.specification, c.name, m.processing_method, m.brand, m.unit, "
@@ -479,7 +491,7 @@ void MaterialPage::refresh()
     const QVariant category = m_categoryCombo->currentData();
     query.addBindValue(category);
     query.addBindValue(category);
-    const QVariant status = m_statusCombo->currentData();
+    const QVariant status = processList ? QVariant() : m_statusCombo->currentData();
     query.addBindValue(status);
     query.addBindValue(status);
     for (int i = 0; i < 4; ++i) query.addBindValue(keyword);
@@ -490,22 +502,16 @@ void MaterialPage::refresh()
     const QStringList headers = {QStringLiteral("ID"), QStringLiteral("物料编码"), QStringLiteral("物料名称"),
         QStringLiteral("规格型号"), QStringLiteral("物料类别"), QStringLiteral("加工方式"),
         QStringLiteral("品牌/最新供应商"), QStringLiteral("单位"), QStringLiteral("单台用量"),
-        QStringLiteral("当前库存"), QStringLiteral("最低库存"), QStringLiteral("库存提示"),
+        QStringLiteral("在库可用"), QStringLiteral("最低库存"), QStringLiteral("库存提示"),
         QStringLiteral("物料状态"), QStringLiteral("批次管理"), QStringLiteral("SN管理"),
         QStringLiteral("默认仓库"), QStringLiteral("默认库位"), QStringLiteral("备注")};
-    for (int i = 0; i < headers.size(); ++i) m_model->setHeaderData(i, Qt::Horizontal, headers.at(i));
+    refreshCatalog(headers, processList);
+    updateMaterialActions();
     m_table->hideColumn(0);
     m_table->resizeColumnsToContents();
     m_table->setColumnWidth(2, qMax(m_table->columnWidth(2), 150));
     m_table->setColumnWidth(3, qMax(m_table->columnWidth(3), 150));
 
-    QSqlQuery totalQuery(m_database);
-    int totalCount = 0;
-    if (totalQuery.exec(QStringLiteral("SELECT COUNT(*) FROM materials")) && totalQuery.next())
-        totalCount = totalQuery.value(0).toInt();
-    m_countLabel->setText(QStringLiteral("当前显示 %1 条 / 物料总数 %2 条")
-                              .arg(m_model->rowCount()).arg(totalCount));
-    refreshBomProducts();
 }
 
 void MaterialPage::refreshBomProducts()
@@ -700,7 +706,7 @@ void MaterialPage::viewBomMaterialDetails()
         "m.unit_usage,m.processing_method,m.minimum_stock,COALESCE(w.code,''),"
         "COALESCE(w.name,''),COALESCE(l.code,''),COALESCE(l.name,''),"
         "m.require_batch,m.require_serial,m.notes,m.is_active,m.created_at,m.updated_at,"
-        "COALESCE((SELECT SUM(s.quantity) FROM stock_balances s WHERE s.material_id=m.id),0) "
+        "COALESCE((SELECT SUM(s.total_quantity) FROM stock_with_loans s WHERE s.material_id=m.id),0) "
         "FROM materials m LEFT JOIN material_categories c ON c.id=m.category_id "
         "LEFT JOIN warehouses w ON w.id=m.default_warehouse_id "
         "LEFT JOIN locations l ON l.id=m.default_location_id WHERE m.id=?"));
@@ -811,10 +817,11 @@ void MaterialPage::viewBomMaterialDetails()
     auto *stockTitle = new QLabel(QStringLiteral("分仓、分库位、分批次库存"), &dialog);
     stockTitle->setStyleSheet(QStringLiteral("font-size:15px;font-weight:600;"));
     layout->addWidget(stockTitle);
-    auto *stockTable = new QTableWidget(0, 7, &dialog);
+    auto *stockTable = new QTableWidget(0, 9, &dialog);
     stockTable->setHorizontalHeaderLabels({
         QStringLiteral("仓库"), QStringLiteral("库位"), QStringLiteral("批次"),
-        QStringLiteral("供应商"), QStringLiteral("库存数量"), QStringLiteral("首次入库时间"),
+        QStringLiteral("供应商"), QStringLiteral("在库可用"), QStringLiteral("借出未还"),
+        QStringLiteral("库存合计"), QStringLiteral("首次入库时间"),
         QStringLiteral("库存更新时间")});
     stockTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     stockTable->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -823,8 +830,8 @@ void MaterialPage::viewBomMaterialDetails()
     QSqlQuery stockQuery(m_database);
     stockQuery.prepare(QStringLiteral(
         "SELECT w.code,w.name,l.code,l.name,s.batch_no,COALESCE(b.supplier,''),"
-        "s.quantity,COALESCE(b.first_in_at,''),s.updated_at "
-        "FROM stock_balances s JOIN warehouses w ON w.id=s.warehouse_id "
+        "s.quantity,s.loaned_quantity,s.total_quantity,COALESCE(b.first_in_at,''),s.updated_at "
+        "FROM stock_with_loans s JOIN warehouses w ON w.id=s.warehouse_id "
         "JOIN locations l ON l.id=s.location_id "
         "LEFT JOIN batches b ON b.material_id=s.material_id AND b.batch_no=s.batch_no "
         "WHERE s.material_id=? ORDER BY w.code,l.code,s.batch_no"));
@@ -841,8 +848,10 @@ void MaterialPage::viewBomMaterialDetails()
                 stockQuery.value(5).toString().trimmed().isEmpty()
                     ? QStringLiteral("未记录") : stockQuery.value(5).toString(),
                 QString::number(stockQuery.value(6).toDouble(), 'g', 12),
-                displayValue(stockQuery.value(7).toString()),
-                displayValue(stockQuery.value(8).toString())
+                QString::number(stockQuery.value(7).toDouble(), 'g', 12),
+                QString::number(stockQuery.value(8).toDouble(), 'g', 12),
+                displayValue(stockQuery.value(9).toString()),
+                displayValue(stockQuery.value(10).toString())
             };
             for (int column = 0; column < values.size(); ++column)
                 stockTable->setItem(row, column, new QTableWidgetItem(values.at(column)));
@@ -867,7 +876,7 @@ qlonglong MaterialPage::selectedMaterialId() const
         return m_bomTree->currentItem() ? m_bomTree->currentItem()->data(0, BomMaterialIdRole).toLongLong() : 0;
     const QModelIndex current = m_table->currentIndex();
     if (!current.isValid()) return 0;
-    return m_model->index(current.row(), 0).data().toLongLong();
+    return current.siblingAtColumn(0).data().toLongLong();
 }
 
 QList<qlonglong> MaterialPage::selectedMaterialIds() const
@@ -1533,8 +1542,8 @@ void MaterialPage::batchEditMaterials()
         for (qlonglong materialId : std::as_const(materialIds)) {
             QSqlQuery stock(m_database);
             stock.prepare(QStringLiteral(
-                "SELECT m.code,COALESCE(SUM(s.quantity),0) FROM materials m "
-                "LEFT JOIN stock_balances s ON s.material_id=m.id WHERE m.id=? GROUP BY m.id"));
+                "SELECT m.code,COALESCE(SUM(s.total_quantity),0) FROM materials m "
+                "LEFT JOIN stock_with_loans s ON s.material_id=m.id WHERE m.id=? GROUP BY m.id"));
             stock.addBindValue(materialId);
             if (stock.exec() && stock.next() && stock.value(1).toDouble() > 0.0000001)
                 occupied.append(stock.value(0).toString());
@@ -2439,11 +2448,13 @@ void MaterialPage::importMaterials()
         const QString category = row.categoryName.isEmpty() ? row.categoryCode : row.categoryName;
         const QString currentStock = row.currentStockProvided
             ? QString::number(row.currentStock, 'g', 15) : QStringLiteral("未提供");
+        const QString minimumStock = row.minimumStockProvided
+            ? QString::number(row.minimumStock, 'g', 15) : QStringLiteral("未提供");
         const QStringList values = {MaterialExcelImporter::statusText(row.status),
             QString::number(row.sourceRow), row.materialCode, row.materialName, row.specification,
             category, row.processingMethod, row.brand, row.unit,
             QString::number(row.unitUsage, 'g', 15), currentStock,
-            QString::number(row.minimumStock, 'g', 15), location, tracking,
+            minimumStock, (row.warehouseProvided || row.locationProvided) ? location : QStringLiteral("未提供"), tracking,
             row.isActive ? QStringLiteral("正常") : QStringLiteral("停用"), row.message};
         QColor background;
         QColor foreground(QStringLiteral("#263238"));
@@ -2577,7 +2588,7 @@ void MaterialPage::importMaterials()
 
     // 物料档案与所有分组的期初库存共用同一个外层事务：要么全部成功，要么全部回滚。
     QSqlQuery begin(m_database);
-    if (!begin.exec(QStringLiteral("BEGIN IMMEDIATE TRANSACTION"))) {
+    if (!begin.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
         QMessageBox::warning(
             this, QStringLiteral("导入失败"),
             QStringLiteral("无法开始导入事务：%1。本次未写入任何物料或库存数据。")
@@ -2627,14 +2638,19 @@ void MaterialPage::importMaterials()
 
 void MaterialPage::exportMaterials()
 {
+    if (m_viewTabs->currentIndex() == 2
+        && m_categoryCombo->currentData(Qt::UserRole + 1).toString() == QStringLiteral("SEMI")) {
+        TableExcelExport::exportPage(this, QStringLiteral("工艺BOM半成品清单"), this);
+        return;
+    }
     const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出物料档案"),
                                                        QStringLiteral("物料档案.xlsx"),
                                                        QStringLiteral("Excel工作簿 (*.xlsx)"));
     if (path.isEmpty()) return;
     QList<QList<QVariant>> rows;
     QSqlQuery query(m_database);
-    query.exec(QStringLiteral(
-        "SELECT m.code,m.name,m.specification,c.name,m.processing_method,m.unit,m.unit_usage,"
+    if (!query.exec(QStringLiteral(
+        "SELECT m.id,m.code,m.name,m.specification,c.name,m.processing_method,m.unit,m.unit_usage,"
         "COALESCE((SELECT SUM(s.quantity) FROM stock_balances s WHERE s.material_id=m.id),0),"
         "m.minimum_stock,COALESCE(w.code,''),COALESCE(l.code,''),"
         "'' AS inventory_batch,'' AS inventory_serials,"
@@ -2643,10 +2659,28 @@ void MaterialPage::exportMaterials()
         "CASE m.is_active WHEN 1 THEN '正常' ELSE '停用' END,m.brand,m.notes "
         "FROM materials m LEFT JOIN material_categories c ON c.id=m.category_id "
         "LEFT JOIN warehouses w ON w.id=m.default_warehouse_id "
-        "LEFT JOIN locations l ON l.id=m.default_location_id ORDER BY m.code"));
-    while (query.next()) {
+        "LEFT JOIN locations l ON l.id=m.default_location_id ORDER BY m.code"))) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), query.lastError().text());
+        return;
+    }
+    QSqlQueryModel archive;
+    archive.setQuery(std::move(query));
+    while (archive.canFetchMore()) archive.fetchMore();
+    QStringList bomErrors;
+    const auto components = catalogComponents(archive, false, true, bomErrors);
+    if (components.isEmpty() && !bomErrors.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), bomErrors.join(QLatin1Char('\n')));
+        return;
+    }
+    for (int index = 0; index < archive.rowCount(); ++index) {
         QList<QVariant> row;
-        for (int column = 0; column < 18; ++column) row.append(query.value(column));
+        for (int col = 1; col < archive.columnCount(); ++col)
+            row.append(archive.index(index, col).data());
+        const auto component = components.value(row.first().toString().toUpper());
+        const QVariant archiveUsage = row.at(6);
+        row[6] = component.unitUsage(archiveUsage);
+        row.append(component.usageByProduct.keys().join(QStringLiteral("、")));
+        row.append(component.usageByProduct.isEmpty() ? QVariant() : archiveUsage);
         rows.append(row);
     }
     QString error;
@@ -2657,12 +2691,14 @@ void MaterialPage::exportMaterials()
          QStringLiteral("默认仓库编码"), QStringLiteral("默认库位编码"),
          QStringLiteral("库存批次"), QStringLiteral("库存SN"),
          QStringLiteral("批次管理"), QStringLiteral("SN管理"), QStringLiteral("物料状态"),
-         QStringLiteral("品牌"), QStringLiteral("备注")}, rows, &error)) {
+         QStringLiteral("品牌"), QStringLiteral("备注"), QStringLiteral("适用成品"),
+         QStringLiteral("档案单台用量")}, rows, &error)) {
         QMessageBox::warning(this, QStringLiteral("导出失败"), error);
         return;
     }
-    QMessageBox::information(this, QStringLiteral("导出完成"),
-                             QStringLiteral("已导出 %1 条物料档案。\n\n文件：%2")
-                                 .arg(rows.size())
-                                 .arg(QDir::toNativeSeparators(path)));
+    const QString message = QStringLiteral("已导出 %1 条物料档案。\n\n文件：%2")
+                                .arg(rows.size()).arg(QDir::toNativeSeparators(path));
+    if (bomErrors.isEmpty()) QMessageBox::information(this, QStringLiteral("导出完成"), message);
+    else QMessageBox::warning(this, QStringLiteral("导出完成"),
+        message + QStringLiteral("\n\n以下工艺BOM的用量未能完整读取：\n") + bomErrors.join(QLatin1Char('\n')));
 }

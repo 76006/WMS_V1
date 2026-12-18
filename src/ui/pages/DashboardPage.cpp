@@ -107,7 +107,7 @@ void DashboardPage::refresh()
     m_materialCount->setText(scalar(QStringLiteral(
         "SELECT COUNT(*) FROM materials WHERE is_active=1")).toString());
     m_totalQuantity->setText(QString::number(scalar(QStringLiteral(
-        "SELECT COALESCE(SUM(quantity),0) FROM stock_balances")).toDouble(), 'f', 3)
+        "SELECT COALESCE(SUM(total_quantity),0) FROM stock_with_loans")).toDouble(), 'f', 3)
                                      .remove(QRegularExpression(QStringLiteral("\\.?0+$"))));
     m_todayInbound->setText(scalar(QStringLiteral(
         "SELECT COUNT(*) FROM business_documents WHERE stock_direction='IN' "

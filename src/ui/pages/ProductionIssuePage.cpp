@@ -1,7 +1,7 @@
 #include "ui/pages/ProductionIssuePage.h"
 
+#include "core/IssueDepartment.h"
 #include "services/InventoryService.h"
-#include "services/ProcessBom.h"
 #include "services/OfficeTemplateService.h"
 #include "ui/dialogs/DocumentTemplateDialog.h"
 #include "ui/widgets/ComboBoxSearch.h"
@@ -23,6 +23,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScopeGuard>
 #include <QSignalBlocker>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -31,12 +32,23 @@
 #include <QUuid>
 #include <QVBoxLayout>
 
-#include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace {
 constexpr int ProductModelRole = Qt::UserRole + 1;
 constexpr int ProductNameRole = Qt::UserRole + 2;
+
+double issuedKits(const QList<ProductionDemand> &demands, double perMachine, double plannedKits)
+{
+    if (demands.isEmpty()) return 0;
+    double kits = plannedKits;
+    for (const auto &line : demands) {
+        if (line.unitUsage <= 0) continue;
+        kits = qMin(kits, line.issued * perMachine / line.unitUsage);
+    }
+    return kits + 0.0000001 >= plannedKits ? plannedKits : std::floor(qMax(0.0, kits) + 0.0000001);
+}
 }
 
 ProductionIssuePage::ProductionIssuePage(QSqlDatabase database,
@@ -84,6 +96,7 @@ ProductionIssuePage::ProductionIssuePage(QSqlDatabase database,
     m_batchEdit = new QLineEdit(panel);
     m_batchEdit->setPlaceholderText(QStringLiteral("例如 PROD-202609-001"));
     m_issueQuantity = new QDoubleSpinBox(panel);
+    m_issueQuantity->setObjectName(QStringLiteral("productionPlanQuantity"));
     m_issueQuantity->setDecimals(0);
     m_issueQuantity->setRange(1, 999999999999.0);
     m_issueQuantity->setValue(1.0);
@@ -110,12 +123,25 @@ ProductionIssuePage::ProductionIssuePage(QSqlDatabase database,
     auto *productionForm = new QFormLayout(m_productionFieldsGroup);
     productionForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
     productionForm->addRow(QStringLiteral("生产批次"), m_batchEdit);
-    productionForm->addRow(QStringLiteral("本次生产台数"), m_issueQuantity);
+    m_quantityLabel = new QLabel(QStringLiteral("批次计划台数"), m_productionFieldsGroup);
+    productionForm->addRow(m_quantityLabel, m_issueQuantity);
     m_taskCombo = new QComboBox(m_productionFieldsGroup);
+    m_taskCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_taskCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     ComboBoxSearch::enableContainsSearch(m_taskCombo, QStringLiteral("按整机生产批次选择任务"));
     productionForm->insertRow(0, QStringLiteral("继续已有任务"), m_taskCombo);
     m_stageCombo = new QComboBox(m_productionFieldsGroup);
-    productionForm->addRow(QStringLiteral("本次领料阶段"), m_stageCombo);
+    m_stageCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_stageCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    productionForm->addRow(QStringLiteral("本次领料组件 / 阶段"), m_stageCombo);
+    m_componentQuantity = new QDoubleSpinBox(m_productionFieldsGroup);
+    m_componentQuantity->setObjectName(QStringLiteral("productionComponentQuantity"));
+    m_componentQuantity->setDecimals(6);
+    m_componentQuantity->setRange(0.000001, 999999999999.0);
+    m_componentQuantity->setKeyboardTracking(false);
+    m_componentQuantity->setValue(1);
+    m_componentQuantity->setToolTip(QStringLiteral("填写本次要领齐的组件数量。已领过的配套物料自动抵扣，实领数量可逐行调整。"));
+    productionForm->addRow(QStringLiteral("本次组件数量"), m_componentQuantity);
     m_stageSummary = new QLabel(m_productionFieldsGroup);
     m_stageSummary->setWordWrap(true);
     productionForm->addRow(m_stageSummary);
@@ -163,7 +189,8 @@ ProductionIssuePage::ProductionIssuePage(QSqlDatabase database,
     recentPanel->setObjectName(QStringLiteral("panel"));
     auto *recentLayout = new QVBoxLayout(recentPanel);
     auto *recentToolbar = new QHBoxLayout;
-    recentToolbar->addWidget(new QLabel(QStringLiteral("近期领料单"), recentPanel));
+    m_recentHeading = new QLabel(recentPanel);
+    recentToolbar->addWidget(m_recentHeading);
     recentToolbar->addStretch();
     auto *editRecentButton = new QPushButton(QStringLiteral("修改单据"), recentPanel);
     editRecentButton->setProperty("primary", true);
@@ -173,9 +200,6 @@ ProductionIssuePage::ProductionIssuePage(QSqlDatabase database,
     recentLayout->addLayout(recentToolbar);
     m_recentTable = new QTableWidget(0, 6, recentPanel);
     m_recentTable->setProperty("businessDocumentTable", true);
-    m_recentTable->setHorizontalHeaderLabels({QStringLiteral("单据号"), QStringLiteral("领料类型"),
-                                              QStringLiteral("日期"), QStringLiteral("生产批次"),
-                                              QStringLiteral("成品"), QStringLiteral("明细数")});
     m_recentTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_recentTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_recentTable->horizontalHeader()->setStretchLastSection(true);
@@ -187,7 +211,7 @@ ProductionIssuePage::ProductionIssuePage(QSqlDatabase database,
 
     connect(editRecentButton, &QPushButton::clicked, this, [this] {
         TableExcelExport::editSelectedBusinessDocument(
-            m_recentTable, this, [this] { refreshRecentDocuments(); });
+            m_recentTable, this, [this] { refreshProductionStages(); });
     });
     connect(m_recentTable, &QTableWidget::cellDoubleClicked, this,
             [this](int row, int) {
@@ -195,29 +219,41 @@ ProductionIssuePage::ProductionIssuePage(QSqlDatabase database,
         m_recentTable->selectRow(row);
         TableExcelExport::editSelectedBusinessDocument(
             m_recentTable, m_recentTable->window(),
-            [this] { refreshRecentDocuments(); }, this->window());
+            [this] { refreshProductionStages(); }, this->window());
     });
     connect(fullScreenRecentButton, &QPushButton::clicked, this, [this] {
         TableExcelExport::fullScreenTable(
-            m_recentTable, QStringLiteral("全部领料单"), this, [this] { refreshRecentDocuments(); });
+            m_recentTable, m_recentHeading->text(), this, [this] { refreshProductionStages(); });
     });
     connect(m_submitButton, &QPushButton::clicked, this, &ProductionIssuePage::submit);
     connect(m_issueQuantity, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] {
+        if (m_taskRunId == 0) updateStageChoices();
         refreshStageProgress();
     });
     connect(m_taskCombo, qOverload<int>(&QComboBox::activated), this, [this] { selectProductionTask(); });
     connect(m_stageCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
-        m_lines->clearLines(); refreshStageProgress();
+        m_defaultComponentQuantity = true;
+        m_lines->clearLines();
+        refreshStageProgress();
+        prefillComponent();
+    });
+    connect(m_componentQuantity, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] {
+        m_defaultComponentQuantity = false;
+        refreshStageProgress();
+        prefillComponent();
     });
     connect(m_batchEdit, &QLineEdit::editingFinished, this, [this] {
         if (m_batchEdit->property("lastStageBatch").toString() == m_batchEdit->text().trimmed()) return;
-        m_lines->clearLines(); refreshProductionStages();
+        m_lines->clearLines();
+        refreshProductionStages();
+        prefillComponent();
     });
     connect(m_lines, &StockLineTable::productionBomRequested,
             this, &ProductionIssuePage::importProductBom);
     connect(m_issueTypeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         m_lines->clearLines();
         updateIssueType();
+        refreshRecentDocuments();
     });
     connect(m_productCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         m_lines->clearLines();
@@ -249,6 +285,7 @@ void ProductionIssuePage::updateIssueType()
     m_issueQuantity->setEnabled(hasProductionProduct);
     m_processBomButton->setEnabled(hasProductionProduct && m_session.canPostProduction());
     if (m_stageCombo && !m_stageCombo->currentData().toString().isEmpty()) m_processBomButton->setEnabled(false);
+    m_lines->setIssueType(m_issueTypeCombo->currentData().toString());
     m_lines->setProductionUsageMode(hasProductionProduct);
     m_lines->setMaterialCategoryFilter(QString());
     m_heading->setText(QStringLiteral("新建%1单")
@@ -256,7 +293,7 @@ void ProductionIssuePage::updateIssueType()
     m_usageHint->setText(
         production
             ? (hasProductionProduct
-                ? QStringLiteral("点击“一键导入BOM用料”按本次台数预填，或点击“带入本阶段未领物料”领取计划余量。实领数量可调整，同一库存批次可分行领取。")
+                ? QStringLiteral("选择生产批次、领料组件，填写本次组件数量后会带入剩余物料。可逐行调整库存批次和实领数量。")
                 : QStringLiteral("生产信息可以不填。当前为直接领料模式，可逐项添加物料并手工填写领用数量；选择成品后可导入BOM并按台数计算。"))
             : QStringLiteral("点击“添加物料”逐项选择本次领用的物料、仓库、库位、批次和数量。"));
     m_submitButton->setEnabled(m_session.canPostProduction());
@@ -301,50 +338,23 @@ void ProductionIssuePage::refreshReferenceData()
     }
     refreshProductionStages();
     updateIssueType();
-    refreshRecentDocuments();
 }
 
 void ProductionIssuePage::importProcessBom()
 {
-    const auto productId = m_productCombo->currentData().toLongLong();
-    ProcessBom bom;
-    QString error;
-    if (!ProcessBom::load(m_database, productId, bom, error)) {
-        QMessageBox::warning(this, QStringLiteral("读取工艺 BOM 失败"), error);
+    QStringList stages;
+    for (int i = 1; i < m_stageCombo->count(); ++i) stages.append(m_stageCombo->itemText(i));
+    if (stages.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("尚无可领料阶段"),
+            QStringLiteral("请先在物料维护的工艺 BOM 中填写该成品的装配和半成品用料。"));
         return;
     }
-    if (bom.groups.isEmpty()) {
-        QMessageBox::information(this, QStringLiteral("尚无工艺 BOM"),
-                                 QStringLiteral("请先在物料维护的“工艺BOM”页签导入该成品的配料表 JSON。"));
-        return;
-    }
-    QStringList names;
-    for (const auto &group : bom.groups) names.append(group.label());
     QInputDialog choice(this);
-    choice.setWindowTitle(QStringLiteral("按工艺组领料"));
-    choice.setLabelText(QStringLiteral("选择本次生产的工艺组"));
-    choice.setComboBoxItems(names);
+    choice.setWindowTitle(QStringLiteral("按阶段领料"));
+    choice.setLabelText(QStringLiteral("选择本次领料阶段"));
+    choice.setComboBoxItems(stages);
     if (choice.exec() != QDialog::Accepted) return;
-    const auto index = choice.findChild<QComboBox *>()->currentIndex();
-    const auto &group = bom.groups.at(index);
-    const auto name = group.label();
-    QList<ProcessBomUsage> usages;
-    if (!group.issueMaterials(m_issueQuantity->value(), usages, error)) {
-        QMessageBox::warning(this, QStringLiteral("该工艺组暂不能领料"), error);
-        return;
-    }
-    QList<QPair<qlonglong, double>> lines;
-    for (const auto &usage : usages) lines.append({usage.materialId, usage.quantity});
-    const auto summary = QStringLiteral("按“%1”生成 %2 种物料的领料明细，替换当前明细。\n"
-                                        "领用量 = 单台用量 × %3（本次生产台数）。")
-                             .arg(name).arg(lines.size()).arg(m_issueQuantity->value());
-    if (QMessageBox::question(this, QStringLiteral("确认工艺用料"), summary) != QMessageBox::Yes) return;
-    if (!m_lines->setProductionMaterials(lines, &error)) {
-        QMessageBox::warning(this, QStringLiteral("带入工艺用料失败"), error);
-        return;
-    }
-    m_usageHint->setText(QStringLiteral("已带入“%1”的 %2 种物料，请核对领用数量并指定库存批次。")
-                             .arg(name).arg(lines.size()));
+    m_stageCombo->setCurrentIndex(choice.findChild<QComboBox *>()->currentIndex() + 1);
 }
 
 void ProductionIssuePage::selectProductionTask()
@@ -366,10 +376,13 @@ void ProductionIssuePage::selectProductionTask()
     m_batchEdit->setText(q.value(0).toString());
     updateIssueType();
     refreshProductionStages();
+    prefillComponent();
 }
 
 void ProductionIssuePage::refreshProductionStages()
 {
+    const auto refreshDocuments = qScopeGuard([this] { refreshRecentDocuments(); });
+    const auto previousRunId = m_taskRunId;
     m_batchEdit->setProperty("lastStageBatch", m_batchEdit->text().trimmed());
     const QString previous = m_stageCombo->currentData().toString();
     const bool hadStages = m_stageCombo->count() > 1;
@@ -381,7 +394,9 @@ void ProductionIssuePage::refreshProductionStages()
     const auto previousFingerprint = m_bomFingerprint;
     m_task = ProductionTask{};
     m_taskRunId = 0;
+    m_history = {};
     m_savedPlanQuantity = 0;
+    m_quantityLabel->setText(QStringLiteral("批次计划台数"));
     m_bomFingerprint.clear();
     const auto productId = m_productCombo->currentData().toLongLong();
     m_issueQuantity->setEnabled(productId > 0);
@@ -394,34 +409,56 @@ void ProductionIssuePage::refreshProductionStages()
     if (run.next()) {
         m_taskRunId = run.value(0).toLongLong();
         m_savedPlanQuantity = run.value(1).toDouble();
+        m_quantityLabel->setText(QStringLiteral("本次参考台数（批次计划 %1 台）").arg(m_savedPlanQuantity, 0, 'g', 12));
     }
     QString error;
-    if (!ProductionTask::load(m_database, m_taskRunId, productId, m_task, &error)) {
+    if (!ProductionTask::loadForPosting(m_database, m_taskRunId, productId, m_task, &error)) {
         m_stageSummary->setText(error); return;
     }
     m_bomFingerprint = m_task.fingerprint();
     if (!previousFingerprint.isEmpty() && previousFingerprint != m_bomFingerprint)
         m_lines->clearLines();
-    for (const auto &s : m_task.issueStages()) {
-        QList<ProductionDemand> demands;
-        if (!m_task.demand(m_database, m_taskRunId, s.key, taskPlanQuantity(), demands, &error)) {
-            m_stageCombo->addItem(QStringLiteral("%1（无法带入用料）").arg(m_task.stagePath(s.key)), s.key);
-            continue;
-        }
-        if (demands.isEmpty()) continue;
-        int pending = 0;
-        for (const auto &d : demands) if (d.remaining() > 0.0000001) ++pending;
-        const QString label = s.key == QStringLiteral("0") ? QStringLiteral("整机装配")
-            : m_task.usesProcessBom() ? QStringLiteral("工艺组") : QStringLiteral("历史半成品阶段");
-        m_stageCombo->addItem(QStringLiteral("%1：%2（未领%3种）")
-            .arg(label, m_task.stagePath(s.key)).arg(pending), s.key);
+    if (!m_task.issueHistory(m_database, m_taskRunId, m_history, &error)) {
+        m_stageSummary->setText(error);
+        return;
     }
+    if (m_history.hasUnassignedIssues) m_stageCombo->setItemText(0, QStringLiteral("整批汇总（含未分阶段记录）"));
+    updateStageChoices();
     const int index = m_stageCombo->findData(previous);
-    m_stageCombo->setCurrentIndex(index > 0 || (hadStages && index == 0) ? index : (m_stageCombo->count() > 1 ? 1 : 0));
+    int selectedStage = index;
+    if (index < 0 || (!hadStages && index == 0)) selectedStage = m_stageCombo->count() > 1 ? 1 : 0;
+    if (previousRunId != m_taskRunId && m_history.hasUnassignedIssues) selectedStage = 0;
+    m_stageCombo->setCurrentIndex(selectedStage);
+    if (previousRunId != m_taskRunId || previousFingerprint != m_bomFingerprint
+        || previous != m_stageCombo->currentData().toString()) m_defaultComponentQuantity = true;
     const QSignalBlocker taskBlocker(m_taskCombo);
     const int taskIndex = m_taskCombo->findData(m_taskRunId);
     m_taskCombo->setCurrentIndex(taskIndex >= 0 ? taskIndex : 0);
     refreshStageProgress();
+}
+
+void ProductionIssuePage::updateStageChoices()
+{
+    const QSignalBlocker blocker(m_stageCombo);
+    QString error;
+    const auto stages = m_task.issueStages();
+    for (const auto &s : stages) {
+        QList<ProductionDemand> demands;
+        QString text;
+        if (m_task.demand(m_history, s.key, taskPlanQuantity(), demands, &error)) {
+            if (demands.isEmpty()) continue;
+            int pending = 0;
+            for (const auto &d : demands) if (d.remaining() > 0.0000001) ++pending;
+            const double planned = taskPlanQuantity() * s.perMachine;
+            text = QStringLiteral("%1（用料领齐 %2/%3 组，未领 %4 种）").arg(m_task.stagePath(s.key))
+                .arg(issuedKits(demands, s.perMachine, planned), 0, 'g', 12).arg(planned, 0, 'g', 12).arg(pending);
+        } else {
+            text = QStringLiteral("%1（无法带入用料）").arg(m_task.stagePath(s.key));
+        }
+        const int index = m_stageCombo->findData(s.key);
+        if (index < 0) m_stageCombo->addItem(text, s.key);
+        else m_stageCombo->setItemText(index, text);
+    }
 }
 
 double ProductionIssuePage::taskPlanQuantity() const
@@ -434,12 +471,17 @@ void ProductionIssuePage::refreshStageProgress()
     const auto key = m_stageCombo->currentData().toString();
     const auto *currentStage = m_task.stage(key);
     const double perMachine = currentStage ? currentStage->perMachine : 1;
-    m_lines->setProductionQuantity(m_issueQuantity->value());
+    m_componentQuantity->setEnabled(currentStage != nullptr);
+    if (m_defaultComponentQuantity) {
+        const QSignalBlocker block(m_componentQuantity);
+        m_componentQuantity->setValue(m_issueQuantity->value() * perMachine);
+    }
+    m_lines->setProductionQuantity(currentStage ? m_componentQuantity->value() / perMachine : m_issueQuantity->value());
     m_demandTable->setRowCount(0);
     m_processBomButton->setEnabled(key.isEmpty() && m_productCombo->currentData().toLongLong() > 0 && m_session.canPostProduction());
     m_remainingButton->setEnabled(false);
-    if (key.isEmpty()) {
-        const bool missingRecipe = m_task.usesProcessBom() && m_task.issueStages().size() == 1;
+    if (key.isEmpty() && !m_history.hasUnassignedIssues) {
+        const bool missingRecipe = m_task.usesProcessBom() && m_task.issueStages().isEmpty();
         m_stageSummary->setText(missingRecipe
             ? QStringLiteral("该成品尚无工艺 BOM。要分阶段领料，请先在“物料维护 → 工艺BOM”中维护工艺组。")
             : QStringLiteral("手工模式不统计阶段未领数量。"));
@@ -447,149 +489,159 @@ void ProductionIssuePage::refreshStageProgress()
     }
     QList<ProductionDemand> demands;
     QString error;
-    if (!m_task.demand(m_database, m_taskRunId, key, taskPlanQuantity(), demands, &error)) {
+    const bool loaded = key.isEmpty()
+        ? m_task.batchDemand(m_database, m_taskRunId, taskPlanQuantity(), demands, &error)
+        : m_task.demand(m_history, key, taskPlanQuantity(), demands, &error);
+    if (!loaded) {
         m_stageSummary->setText(error); return;
     }
+    const auto unassignedQuantities = m_history.issuedByStage.value(QString());
+    bool pending = false;
     for (const auto &d : demands) {
         const int row = m_demandTable->rowCount(); m_demandTable->insertRow(row);
+        const double unassigned = key.isEmpty() ? 0 : unassignedQuantities.value(d.materialId);
+        const double confirmed = qMax(0.0, d.remaining() - unassigned);
+        if (confirmed > 0.0000001) pending = true;
+        QString remaining = QString::number(d.remaining(),'g',12);
+        if (unassigned > 0.0000001 && d.remaining() > 0.0000001)
+            remaining = QStringLiteral("%1～%2（待核对）").arg(confirmed, 0, 'g', 12).arg(remaining);
         const QStringList values{d.code, d.name, QString::number(d.required,'g',12),
-            QString::number(d.issued,'g',12), QString::number(d.remaining(),'g',12)};
+            QString::number(d.issued,'g',12), remaining};
         for (int col = 0; col < values.size(); ++col) m_demandTable->setItem(row,col,new QTableWidgetItem(values.at(col)));
     }
     const auto *stage = m_task.stage(key);
-    const bool pending = std::any_of(demands.cbegin(), demands.cend(),
-        [](const ProductionDemand &d) { return d.remaining() > 0.0000001; });
     m_remainingButton->setEnabled(pending && m_session.canPostProduction());
-    if (m_task.usesProcessBom() && key != QStringLiteral("0")) {
-        m_stageSummary->setText(QStringLiteral("%1：计划 %2 组，按实际领用数量累计进度。")
-            .arg(stage->name).arg(taskPlanQuantity() * perMachine, 0, 'g', 12));
+    if (key.isEmpty()) {
+        m_stageSummary->setText(QStringLiteral("部分旧领料明细的备注无法确定组件。此处汇总整批领料，可选择上方组件查看已归属的明细。"));
         return;
     }
-    const double received = ProductionTask::received(m_database, m_taskRunId, key, &error);
+    const QString unassigned = m_history.hasUnassignedIssues
+        ? QStringLiteral(" 有未分阶段明细的物料显示未领范围，自动带入取下限。") : QString();
+    if (m_task.usesProcessBom() && key != QStringLiteral("0")) {
+        const double planned = taskPlanQuantity() * perMachine;
+        const double complete = issuedKits(demands, perMachine, planned);
+        m_stageSummary->setText(QStringLiteral("%1，每台 %2 组，整批计划 %3 组。用料已领齐 %4 组，待领齐 %5 组。%6")
+            .arg(stage->name).arg(perMachine, 0, 'g', 12).arg(planned, 0, 'g', 12)
+            .arg(complete, 0, 'g', 12).arg(planned - complete, 0, 'g', 12).arg(unassigned));
+        return;
+    }
+    const double received = m_task.stageReceived(m_database, m_taskRunId, key, &error);
     if (received < 0) { m_stageSummary->setText(error); return; }
     m_stageSummary->setText(QStringLiteral("%1：计划 %2，已完工入库 %3。仅带出本阶段用料，遇到下级半成品直接领其库存；可使用其他任务生产的库存批号。")
-        .arg(stage->name).arg(taskPlanQuantity() * perMachine,0,'g',12).arg(received,0,'g',12));
-    if (m_task.usesProcessBom() && m_task.issueStages().size() == 1)
-        m_stageSummary->setText(m_stageSummary->text() + QStringLiteral(" 如需半成品领料，请先在物料维护中维护该产品的工艺 BOM。"));
+        .arg(stage->name).arg(taskPlanQuantity() * perMachine,0,'g',12).arg(received,0,'g',12) + unassigned);
 }
 
-void ProductionIssuePage::importStageBom(bool useRemaining)
+void ProductionIssuePage::prefillComponent()
+{
+    if (m_batchEdit->text().trimmed().isEmpty() || !m_session.canPostProduction()
+        || m_issueTypeCombo->currentData() != QStringLiteral("SCLL")
+        || !m_task.stage(m_stageCombo->currentData().toString())) return;
+    if (!importStageBom(true, false)) m_lines->clearLines();
+}
+
+bool ProductionIssuePage::importStageBom(bool useRemaining, bool interactive)
 {
     if (m_batchEdit->text().trimmed().isEmpty()) {
         QMessageBox::information(this, QStringLiteral("填写生产批次"), QStringLiteral("请先填写整机生产批次，后续分次领料会关联此任务。"));
-        return;
+        return false;
     }
     const auto key = m_stageCombo->currentData().toString();
+    const auto *stage = m_task.stage(key);
     QList<ProductionDemand> demand;
     QString error;
-    const double count = useRemaining ? taskPlanQuantity() : m_issueQuantity->value();
-    if (!m_task.demand(m_database, m_taskRunId, key, count, demand, &error)) {
-        QMessageBox::warning(this, QStringLiteral("读取阶段用料失败"), error);
-        return;
+    const double equivalentMachines = stage ? m_componentQuantity->value() / stage->perMachine
+                                           : m_issueQuantity->value();
+    const double count = useRemaining ? taskPlanQuantity() : equivalentMachines;
+    if (m_taskRunId > 0) {
+        ProductionIssueHistory latest;
+        if (!m_task.issueHistory(m_database, m_taskRunId, latest, &error)) {
+            if (interactive) QMessageBox::warning(this, QStringLiteral("读取领料记录失败"), error);
+            else m_stageSummary->setText(error);
+            return false;
+        }
+        m_history = std::move(latest);
+        updateStageChoices();
+        refreshStageProgress();
+    }
+    const bool loaded = key.isEmpty() && m_history.hasUnassignedIssues
+        ? m_task.batchDemand(m_database, m_taskRunId, count, demand, &error)
+        : m_task.demand(m_history, key, count, demand, &error);
+    if (!loaded) {
+        if (interactive) QMessageBox::warning(this, QStringLiteral("读取阶段用料失败"), error);
+        else m_stageSummary->setText(error);
+        return false;
     }
     QList<QPair<qlonglong, double>> materials;
-    for (const auto &d : demand) {
-        if (!useRemaining || d.remaining() > 0.0000001) materials.append({d.materialId, d.unitUsage});
+    const auto unassigned = m_history.issuedByStage.value(QString());
+    double targetMachines = count;
+    if (useRemaining && stage) {
+        const double planned = count * stage->perMachine;
+        const double complete = issuedKits(demand, stage->perMachine, planned);
+        targetMachines = qMin(planned, complete + m_componentQuantity->value()) / stage->perMachine;
+    }
+    for (auto &d : demand) {
+        if (useRemaining && stage) {
+            // Start at the first incomplete kit so parts issued ahead of others carry forward.
+            d.required = qMin(d.required, d.unitUsage * targetMachines);
+            d.issued += unassigned.value(d.materialId);
+        }
+        if ((useRemaining && d.remaining() > 0.0000001) || (!useRemaining && d.unitUsage > 0))
+            materials.append({d.materialId, d.unitUsage});
     }
     if (materials.isEmpty()) {
         refreshStageProgress();
-        QMessageBox::information(this, QStringLiteral("阶段用料"), QStringLiteral("当前没有符合条件的阶段用料。"));
-        return;
+        if (interactive) QMessageBox::information(this, QStringLiteral("阶段用料"), QStringLiteral("当前没有符合条件的阶段用料。"));
+        return false;
     }
-    const auto prompt = useRemaining ? QStringLiteral("按阶段计划的未领数量替换当前明细？")
-        : QStringLiteral("按本次 %1 台的阶段 BOM 用量替换当前明细？").arg(count, 0, 'g', 12);
-    if (QMessageBox::question(this, QStringLiteral("带入本阶段用料"), prompt) != QMessageBox::Yes) return;
+    if (interactive) {
+        const auto prompt = useRemaining ? QStringLiteral("按本次需求、未领数量和所选库存批次的可用量替换当前明细？")
+            : stage ? QStringLiteral("按本次 %1 组的完整 BOM 用量替换当前明细？").arg(m_componentQuantity->value(), 0, 'g', 12)
+                    : QStringLiteral("按本次 %1 台的完整 BOM 用量替换当前明细？").arg(count, 0, 'g', 12);
+        if (QMessageBox::question(this, QStringLiteral("带入本阶段用料"), prompt) != QMessageBox::Yes) return false;
+    }
     const bool ok = useRemaining ? m_lines->setProductionRemaining(demand, &error)
                                  : m_lines->setProductionMaterials(materials, &error);
-    if (!ok) QMessageBox::warning(this, QStringLiteral("带入失败"), error);
+    if (ok && stage) m_defaultComponentQuantity = false;
+    if (!ok) {
+        if (interactive) QMessageBox::warning(this, QStringLiteral("带入失败"), error);
+        else m_stageSummary->setText(m_stageSummary->text() + QStringLiteral(" ") + error);
+    }
+    return ok;
 }
 
 void ProductionIssuePage::importProductBom()
 {
-    if (!m_stageCombo->currentData().toString().isEmpty()) {
+    if (m_history.hasUnassignedIssues || !m_stageCombo->currentData().toString().isEmpty()) {
         importStageBom(false);
         return;
     }
-    const qlonglong productId = m_productCombo->currentData().toLongLong();
-    if (productId <= 0) {
-        QMessageBox::information(this, QStringLiteral("请选择成品"),
-                                 QStringLiteral("请先选择需要生产的成品物料。"));
-        return;
-    }
-
-    QList<QPair<qlonglong, double>> materials;
-    QStringList inactiveMaterials;
-    QSqlQuery query(m_database);
-    query.prepare(QStringLiteral(
-        "WITH RECURSIVE bom_tree(id,component_material_id,total_quantity) AS ("
-        " SELECT id,component_material_id,quantity FROM material_bom_items "
-        " WHERE product_material_id=? AND parent_item_id IS NULL"
-        " UNION ALL"
-        " SELECT child.id,child.component_material_id,"
-        "        parent.total_quantity*child.quantity"
-        " FROM material_bom_items child JOIN bom_tree parent "
-        " ON child.parent_item_id=parent.id WHERE child.product_material_id=?"
-        ") "
-        "SELECT tree.component_material_id,SUM(tree.total_quantity),m.code,m.name,m.is_active "
-        "FROM bom_tree tree JOIN materials m ON m.id=tree.component_material_id "
-        "WHERE NOT EXISTS(SELECT 1 FROM material_bom_items child "
-        "                 WHERE child.parent_item_id=tree.id) "
-        "GROUP BY tree.component_material_id,m.code,m.name,m.is_active ORDER BY m.code"));
-    query.addBindValue(productId);
-    query.addBindValue(productId);
-    if (!query.exec()) {
-        QMessageBox::warning(this, QStringLiteral("读取BOM失败"), query.lastError().text());
-        return;
-    }
-    while (query.next()) {
-        if (!query.value(4).toBool()) {
-            inactiveMaterials.append(
-                QStringLiteral("%1 - %2").arg(query.value(2).toString(),
-                                               query.value(3).toString()));
-            continue;
-        }
-        materials.append({query.value(0).toLongLong(), query.value(1).toDouble()});
-    }
-
-    if (!inactiveMaterials.isEmpty()) {
-        QMessageBox::warning(
-            this, QStringLiteral("BOM包含停用物料"),
-            QStringLiteral("以下BOM末级物料已停用，无法生成完整领料明细：\n\n%1\n\n"
-                           "请先在物料维护中启用或替换这些物料。")
-                .arg(inactiveMaterials.join(QLatin1Char('\n'))));
-        return;
-    }
-    if (materials.isEmpty()) {
-        QMessageBox::information(
-            this, QStringLiteral("BOM没有可导入用料"),
-            QStringLiteral("当前成品尚未维护BOM，或BOM中没有末级领用物料。"));
-        return;
-    }
-
-    if (QMessageBox::question(
-            this, QStringLiteral("确认导入BOM用料"),
-            QStringLiteral("将按当前成品BOM导入 %1 种末级物料，并替换当前领料明细。\n\n"
-                           "总用量将按“生产台数 × BOM累计用量”计算，导入后仍需逐项指定库存批次。")
-                .arg(materials.size())) != QMessageBox::Yes) {
-        return;
-    }
-
-    QString error;
-    if (!m_lines->setProductionMaterials(materials, &error)) {
-        QMessageBox::warning(this, QStringLiteral("导入BOM用料失败"), error);
-        return;
-    }
-    m_usageHint->setText(
-        QStringLiteral("已从当前成品BOM导入 %1 种末级物料；总用量已按 %2 台计算，请逐项确认仓库、库位和库存批次。")
-            .arg(materials.size())
-            .arg(m_issueQuantity->value(), 0, 'f', 0));
+    importProcessBom();
 }
 
 void ProductionIssuePage::refreshRecentDocuments()
 {
     m_recentTable->setRowCount(0);
     QSqlQuery query(m_database);
-    query.exec(QStringLiteral(
+    const bool batchSelected = m_taskRunId > 0 && m_issueTypeCombo->currentData() == QStringLiteral("SCLL");
+    QStringList headers;
+    if (batchSelected) {
+        m_recentHeading->setText(QStringLiteral("生产批次 %1 的领料明细").arg(m_batchEdit->text().trimmed()));
+        headers = {tr("单据号"), tr("日期"), tr("领料阶段"), tr("物料编码"), tr("物料名称"),
+                   tr("库存批次"), tr("领料数量"), tr("退料数量"), tr("撤销数量"), tr("净领数量")};
+        query.prepare(QStringLiteral(
+            "SELECT d.id,d.document_no,d.document_date,i.id,m.code,m.name,i.batch_no,"
+            "i.quantity,i.returned_quantity,i.reversed_quantity,i.quantity-i.returned_quantity-i.reversed_quantity "
+            "FROM business_documents d JOIN business_document_items i ON i.document_id=d.id "
+            "JOIN materials m ON m.id=i.material_id "
+            "WHERE d.production_run_id=? AND d.document_type='SCLL' "
+            "AND d.status IN ('POSTED','PARTIALLY_REVERSED','REVERSED') "
+            "AND EXISTS(SELECT 1 FROM inventory_ledger l WHERE l.document_item_id=i.id AND l.business_type='SCLL') "
+            "ORDER BY d.id DESC,i.line_number"));
+        query.addBindValue(m_taskRunId);
+    } else {
+        m_recentHeading->setText(QStringLiteral("近期领料单"));
+        headers = {tr("单据号"), tr("领料类型"), tr("日期"), tr("生产批次"), tr("成品"), tr("明细数")};
+        query.prepare(QStringLiteral(
         "SELECT d.id,d.document_no,CASE d.document_type "
         "WHEN 'SCLL' THEN '生产领料' WHEN 'SHLL' THEN '售后领料' "
         "WHEN 'YFLL' THEN '研发领料' WHEN 'QTLL' THEN '其他领料' "
@@ -603,12 +655,24 @@ void ProductionIssuePage::refreshRecentDocuments()
         "(d.document_type IN ('WXLY','YPLY','QTCK') AND (d.purpose LIKE '%领料%' OR EXISTS("
         "SELECT 1 FROM document_forms f WHERE f.document_id=d.id AND f.form_kind='productionIssue')))) "
         "GROUP BY d.id,p.id ORDER BY d.id DESC")
-        + (m_recentTable->property("tableFullScreenActive").toBool() ? QString() : QStringLiteral(" LIMIT 20")));
+            + (m_recentTable->property("tableFullScreenActive").toBool() ? QString() : QStringLiteral(" LIMIT 20")));
+    }
+    m_recentTable->setColumnCount(headers.size());
+    m_recentTable->setHorizontalHeaderLabels(headers);
+    if (!query.exec()) {
+        m_recentHeading->setText(QStringLiteral("读取领料记录失败：%1").arg(query.lastError().text()));
+        return;
+    }
     while (query.next()) {
         const int row = m_recentTable->rowCount();
         m_recentTable->insertRow(row);
-        for (int column = 0; column < 6; ++column) {
-            auto *item = new QTableWidgetItem(query.value(column + 1).toString());
+        for (int column = 0; column < headers.size(); ++column) {
+            QString value = query.value(column + 1).toString();
+            if (batchSelected && column == 2) {
+                const auto *stage = m_task.stage(m_history.stageByItem.value(query.value(3).toLongLong()));
+                value = stage ? stage->name : QStringLiteral("未分阶段");
+            }
+            auto *item = new QTableWidgetItem(value);
             item->setData(Qt::UserRole, query.value(0));
             m_recentTable->setItem(row, column, item);
         }
@@ -646,10 +710,7 @@ void ProductionIssuePage::submit()
     issueForm.fields.insert(QStringLiteral("hasProductionContext"),
                             hasProductionContext ? QStringLiteral("1") : QStringLiteral("0"));
     issueForm.fields.insert(QStringLiteral("receivingDepartment"),
-                            issueType == QStringLiteral("SCLL") ? QStringLiteral("生产部")
-                            : issueType == QStringLiteral("SHLL") ? QStringLiteral("售后部")
-                            : issueType == QStringLiteral("YFLL") ? QStringLiteral("研发部")
-                                                                   : QStringLiteral("其他"));
+                            receivingDepartment(issueType));
     if (hasProduct) {
         issueForm.fields.insert(QStringLiteral("productName"),
                                 m_productCombo->currentData(ProductNameRole).toString());
@@ -664,6 +725,12 @@ void ProductionIssuePage::submit()
         if (stage) {
             issueForm.fields.insert(QStringLiteral("productName"), stage->name);
             issueForm.fields.insert(QStringLiteral("productModel"), stage->model);
+            const QString count = QString::number(m_componentQuantity->value(), 'g', 12);
+            issueForm.fields.insert(QStringLiteral("componentQuantity"), count);
+            QString notes = issueForm.fields.value(QStringLiteral("notes"));
+            if (!notes.isEmpty()) notes += QLatin1Char('\n');
+            notes += QStringLiteral("领料组件：%1，本次组件数量：%2").arg(stage->name, count);
+            issueForm.fields.insert(QStringLiteral("notes"), notes);
         }
     }
     issueForm.lines = OfficeTemplateService::materialLines(m_database, movementLines, &error);
@@ -689,9 +756,8 @@ void ProductionIssuePage::submit()
     }
 
     const QString confirmation = hasProductionContext
-        ? QStringLiteral("确认按 %1 台提交 %2 条生产领料明细？库存将整单扣减并生成库存流水。")
-              .arg(m_issueQuantity->value(), 0, 'f', 0)
-              .arg(movementLines.size())
+        ? QStringLiteral("确认向生产批次 %1 提交 %2 条领料明细？库存将按各行实领数量扣减。")
+              .arg(m_batchEdit->text().trimmed()).arg(movementLines.size())
         : QStringLiteral("确认提交 %1 条%2明细？库存将整单扣减并生成库存流水。")
               .arg(movementLines.size()).arg(issueName);
     if (QMessageBox::question(this, QStringLiteral("确认%1").arg(issueName), confirmation)
@@ -704,7 +770,7 @@ void ProductionIssuePage::submit()
     document.documentDate = m_dateEdit->date();
     document.handlerName = m_handlerEdit->text().trimmed();
     document.purpose = issueName;
-    document.notes = m_notesEdit->toPlainText().trimmed();
+    document.notes = issueForm.fields.value(QStringLiteral("notes"));
     document.submissionToken = m_submissionToken;
     if (hasProductionContext) {
         document.productionStageKey = m_stageCombo->currentData().toString();

@@ -78,6 +78,26 @@ template<> struct Codec<StockMovementRequest> {
   return v;
  }
 };
+template<> struct Codec<MaterialLoanRequest> {
+ static QJsonValue put(const MaterialLoanRequest &v){
+  QJsonObject o=Codec<StockMovementRequest>::put(v).toObject();
+  o.insert("department",Codec<QString>::put(v.department));
+  o.insert("borrower",Codec<QString>::put(v.borrower));
+  o.insert("reason",Codec<QString>::put(v.reason));
+  o.insert("submissionToken",Codec<QString>::put(v.submissionToken));
+  o.insert("dueDate",Codec<QDate>::put(v.dueDate));
+  return o;
+ }
+ static MaterialLoanRequest get(const QJsonValue &value){ MaterialLoanRequest v; const auto o=value.toObject();
+  static_cast<StockMovementRequest&>(v)=Codec<StockMovementRequest>::get(value);
+  if(o.contains("department")) v.department=Codec<QString>::get(o.value("department"));
+  if(o.contains("borrower")) v.borrower=Codec<QString>::get(o.value("borrower"));
+  if(o.contains("reason")) v.reason=Codec<QString>::get(o.value("reason"));
+  if(o.contains("submissionToken")) v.submissionToken=Codec<QString>::get(o.value("submissionToken"));
+  if(o.contains("dueDate")) v.dueDate=Codec<QDate>::get(o.value("dueDate"));
+  return v;
+ }
+};
 template<> struct Codec<InboundInspectionRequest> {
  static QJsonValue put(const InboundInspectionRequest &v){
   QJsonObject o;
@@ -370,6 +390,7 @@ template<> struct Codec<PostedDocumentEdit> {
 template<> struct Codec<InitialInventoryLine> {
  static QJsonValue put(const InitialInventoryLine &v){
   QJsonObject o;
+  o.insert("materialOnly",v.materialOnly);
   o.insert("materialCode",Codec<QString>::put(v.materialCode));
   o.insert("materialName",Codec<QString>::put(v.materialName));
   o.insert("specification",Codec<QString>::put(v.specification));
@@ -382,6 +403,7 @@ template<> struct Codec<InitialInventoryLine> {
   return o;
  }
  static InitialInventoryLine get(const QJsonValue &value){ InitialInventoryLine v; const auto o=value.toObject();
+  v.materialOnly=o.value("materialOnly").toBool();
   if(o.contains("materialCode")) v.materialCode=Codec<QString>::get(o.value("materialCode"));
   if(o.contains("materialName")) v.materialName=Codec<QString>::get(o.value("materialName"));
   if(o.contains("specification")) v.specification=Codec<QString>::get(o.value("specification"));
@@ -397,6 +419,7 @@ template<> struct Codec<InitialInventoryLine> {
 template<> struct Codec<InitialInventoryRequest> {
  static QJsonValue put(const InitialInventoryRequest &v){
   QJsonObject o;
+  o.insert("quantityMode",v.quantityMode);
   o.insert("documentDate",Codec<QDate>::put(v.documentDate));
   o.insert("handlerName",Codec<QString>::put(v.handlerName));
   o.insert("sourceFile",Codec<QString>::put(v.sourceFile));
@@ -407,6 +430,7 @@ template<> struct Codec<InitialInventoryRequest> {
   return o;
  }
  static InitialInventoryRequest get(const QJsonValue &value){ InitialInventoryRequest v; const auto o=value.toObject();
+  v.quantityMode=o.value("quantityMode").toString();
   if(o.contains("documentDate")) v.documentDate=Codec<QDate>::get(o.value("documentDate"));
   if(o.contains("handlerName")) v.handlerName=Codec<QString>::get(o.value("handlerName"));
   if(o.contains("sourceFile")) v.sourceFile=Codec<QString>::get(o.value("sourceFile"));
@@ -481,6 +505,8 @@ template<> struct Codec<InspectionNoticeLine> {
   o.insert("qualifiedQuantity",Codec<double>::put(v.qualifiedQuantity));
   o.insert("unqualifiedQuantity",Codec<double>::put(v.unqualifiedQuantity));
   o.insert("inboundQuantity",Codec<double>::put(v.inboundQuantity));
+  o.insert("refundQuantity",Codec<double>::put(v.refundQuantity));
+  o.insert("dispositionPending",Codec<bool>::put(v.dispositionPending));
   return o;
  }
  static InspectionNoticeLine get(const QJsonValue &value){ InspectionNoticeLine v; const auto o=value.toObject();
@@ -497,6 +523,8 @@ template<> struct Codec<InspectionNoticeLine> {
   if(o.contains("qualifiedQuantity")) v.qualifiedQuantity=Codec<double>::get(o.value("qualifiedQuantity"));
   if(o.contains("unqualifiedQuantity")) v.unqualifiedQuantity=Codec<double>::get(o.value("unqualifiedQuantity"));
   if(o.contains("inboundQuantity")) v.inboundQuantity=Codec<double>::get(o.value("inboundQuantity"));
+  if(o.contains("refundQuantity")) v.refundQuantity=Codec<double>::get(o.value("refundQuantity"));
+  if(o.contains("dispositionPending")) v.dispositionPending=Codec<bool>::get(o.value("dispositionPending"));
   return v;
  }
 };
@@ -531,12 +559,14 @@ template<> struct Codec<InspectionNoticeLineResult> {
   o.insert("itemId",Codec<qlonglong>::put(v.itemId));
   o.insert("qualifiedQuantity",Codec<double>::put(v.qualifiedQuantity));
   o.insert("unqualifiedQuantity",Codec<double>::put(v.unqualifiedQuantity));
+  o.insert("refundQuantity",Codec<double>::put(v.refundQuantity));
   return o;
  }
  static InspectionNoticeLineResult get(const QJsonValue &value){ InspectionNoticeLineResult v; const auto o=value.toObject();
   if(o.contains("itemId")) v.itemId=Codec<qlonglong>::get(o.value("itemId"));
   if(o.contains("qualifiedQuantity")) v.qualifiedQuantity=Codec<double>::get(o.value("qualifiedQuantity"));
   if(o.contains("unqualifiedQuantity")) v.unqualifiedQuantity=Codec<double>::get(o.value("unqualifiedQuantity"));
+  if(o.contains("refundQuantity")) v.refundQuantity=Codec<double>::get(o.value("refundQuantity"));
   return v;
  }
 };
@@ -581,6 +611,8 @@ template<> struct Codec<InspectionResultRecord> {
   o.insert("lineCount",Codec<int>::put(v.lineCount));
   o.insert("qualifiedQuantity",Codec<double>::put(v.qualifiedQuantity));
   o.insert("unqualifiedQuantity",Codec<double>::put(v.unqualifiedQuantity));
+  o.insert("refundQuantity",Codec<double>::put(v.refundQuantity));
+  o.insert("undisposedQuantity",Codec<double>::put(v.undisposedQuantity));
   o.insert("lines",Codec<QList<InspectionNoticeLine>>::put(v.lines));
   return o;
  }
@@ -600,6 +632,8 @@ template<> struct Codec<InspectionResultRecord> {
   if(o.contains("lineCount")) v.lineCount=Codec<int>::get(o.value("lineCount"));
   if(o.contains("qualifiedQuantity")) v.qualifiedQuantity=Codec<double>::get(o.value("qualifiedQuantity"));
   if(o.contains("unqualifiedQuantity")) v.unqualifiedQuantity=Codec<double>::get(o.value("unqualifiedQuantity"));
+  if(o.contains("refundQuantity")) v.refundQuantity=Codec<double>::get(o.value("refundQuantity"));
+  if(o.contains("undisposedQuantity")) v.undisposedQuantity=Codec<double>::get(o.value("undisposedQuantity"));
   if(o.contains("lines")) v.lines=Codec<QList<InspectionNoticeLine>>::get(o.value("lines"));
   return v;
  }
@@ -655,6 +689,7 @@ template<> struct Codec<InspectionNotice> {
   o.insert("qualifiedQuantity",Codec<double>::put(v.qualifiedQuantity));
   o.insert("unqualifiedQuantity",Codec<double>::put(v.unqualifiedQuantity));
   o.insert("inboundQuantity",Codec<double>::put(v.inboundQuantity));
+  o.insert("refundQuantity",Codec<double>::put(v.refundQuantity));
   o.insert("lines",Codec<QList<InspectionNoticeLine>>::put(v.lines));
   return o;
  }
@@ -688,6 +723,7 @@ template<> struct Codec<InspectionNotice> {
   if(o.contains("qualifiedQuantity")) v.qualifiedQuantity=Codec<double>::get(o.value("qualifiedQuantity"));
   if(o.contains("unqualifiedQuantity")) v.unqualifiedQuantity=Codec<double>::get(o.value("unqualifiedQuantity"));
   if(o.contains("inboundQuantity")) v.inboundQuantity=Codec<double>::get(o.value("inboundQuantity"));
+  if(o.contains("refundQuantity")) v.refundQuantity=Codec<double>::get(o.value("refundQuantity"));
   if(o.contains("lines")) v.lines=Codec<QList<InspectionNoticeLine>>::get(o.value("lines"));
   return v;
  }

@@ -134,7 +134,10 @@ bool BusinessDatabase::upgradeProcessBoms(QSqlDatabase raw, const QString &produ
         {22, ":/database/migrations/022_process_boms.sql"},
         {23, ":/database/migrations/023_production_stages.sql"},
         {24, ":/database/migrations/024_purchase_suppliers.sql"},
-        {25, ":/database/postgresql/025_flexible_production_issues.sql"}
+        {25, ":/database/postgresql/025_flexible_production_issues.sql"},
+        {26, ":/database/postgresql/026_material_loans.sql"},
+        {27, ":/database/migrations/027_issue_department.sql"},
+        {28, ":/database/migrations/028_inspection_refunds.sql"}
     };
     for (const auto &migration : migrations) {
         if (!query.exec(QStringLiteral("SELECT 1 FROM schema_migrations WHERE version=%1").arg(migration.version))) {

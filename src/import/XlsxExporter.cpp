@@ -313,7 +313,11 @@ bool packageWorkbook(const QString &filePath, const QStringList &sheetNames,
         "try{foreach($p in [IO.Directory]::EnumerateFiles($root,'*','AllDirectories')){"
         "$name=$p.Substring($root.Length+1).Replace([char]92,[char]47);"
         "$null=[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z,$p,$name)}}finally{$z.Dispose()}");
-    zip.start(QStringLiteral("powershell.exe"),
+    // A packaged host can be launched with only PostgreSQL and System32 on PATH.
+    const QString systemShell = QDir(qEnvironmentVariable("SystemRoot"))
+        .filePath(QStringLiteral("System32/WindowsPowerShell/v1.0/powershell.exe"));
+    zip.start(QDir::isAbsolutePath(systemShell) && QFileInfo::exists(systemShell)
+                  ? systemShell : QStringLiteral("powershell.exe"),
               {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
                QStringLiteral("-Command"), script});
     if (!zip.waitForFinished(30000) || zip.exitStatus() != QProcess::NormalExit || zip.exitCode() != 0) {

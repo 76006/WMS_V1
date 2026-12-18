@@ -10,6 +10,7 @@
 #include <QVariant>
 
 #include <cmath>
+#include <algorithm>
 
 namespace {
 constexpr double ProductionQuantityTolerance = 0.0000001;
@@ -204,7 +205,7 @@ qlonglong InventoryService::ensureProductionRun(const ProductionRunRequest &run,
 
 bool InventoryService::saveProductionStage(qlonglong documentId, qlonglong runId,
                                            const StockDocumentRequest &document, bool inbound,
-                                           QString *errorMessage)
+                                           QString *errorMessage, qlonglong *receiptMaterialId)
 {
     if (document.productionStageKey.isEmpty()) {
         if (runId > 0) {
@@ -225,34 +226,54 @@ bool InventoryService::saveProductionStage(qlonglong documentId, qlonglong runId
         setProductionError(errorMessage, QStringLiteral("找不到整机生产批次。")); return false;
     }
     ProductionTask task;
-    if (!ProductionTask::load(m_database, runId, run.value(0).toLongLong(), task, errorMessage)) return false;
+    if (!ProductionTask::loadForPosting(m_database, runId, run.value(0).toLongLong(), task, errorMessage)) return false;
     if (document.productionBomFingerprint != task.fingerprint()) {
         setProductionError(errorMessage, QStringLiteral("BOM已发生变化，请重新选择任务并带入用料。")); return false;
     }
-    QSqlQuery legacy(m_database);
-    legacy.prepare(QStringLiteral("SELECT 1 FROM business_documents d WHERE d.production_run_id=? "
-        "AND d.document_type='SCLL' AND d.status IN ('POSTED','PARTIALLY_REVERSED','REVERSED') "
-        "AND EXISTS(SELECT 1 FROM business_document_items i WHERE i.document_id=d.id "
-        "AND i.quantity-i.returned_quantity-i.reversed_quantity>0.0000001 "
-        "AND EXISTS(SELECT 1 FROM inventory_ledger l WHERE l.document_item_id=i.id AND l.business_type='SCLL')) "
-        "AND NOT EXISTS(SELECT 1 FROM production_document_stages s WHERE s.document_id=d.id)"));
-    legacy.addBindValue(runId);
-    if (!legacy.exec()) { setProductionError(errorMessage, legacy.lastError().text()); return false; }
-    if (legacy.next()) {
-        setProductionError(errorMessage, QStringLiteral("此批次有旧版未区分半成品的领料记录，无法自动分摊。请为分阶段生产建立新的生产批次。"));
+    const auto stages = inbound ? task.receiptStages() : task.issueStages();
+    if (std::none_of(stages.cbegin(), stages.cend(), [&](const ProductionStage &s) { return s.key == document.productionStageKey; })) {
+        setProductionError(errorMessage, QStringLiteral("该阶段已从当前工艺 BOM 移除，请重新选择阶段。"));
         return false;
     }
     if (inbound) {
         if (!task.isReceiptStage(document.productionStageKey)) {
             setProductionError(errorMessage, QStringLiteral("请选择可完工入库的半成品或整机。")); return false;
         }
-        const auto *stage = task.stage(document.productionStageKey);
-        for (const auto &line : document.lines) if (line.materialId != stage->materialId) {
-            setProductionError(errorMessage, QStringLiteral("完工入库物料与所选半成品/整机工序不一致。")); return false;
+        const auto &key = document.productionStageKey;
+        const bool component = key != QStringLiteral("0");
+        qlonglong materialId = 0;
+        if (!task.receiptMaterial(m_database, runId, key, materialId, errorMessage)) return false;
+        for (const auto &line : document.lines) {
+            if (component && line.batchNo.trimmed().isEmpty()) {
+                setProductionError(errorMessage, QStringLiteral("请填写该组件的入库批次。"));
+                return false;
+            }
+            if (line.materialId != materialId && !(component && line.materialId == 0)) {
+                setProductionError(errorMessage, QStringLiteral("完工入库物料与所选组件或整机不一致。"));
+                return false;
+            }
         }
+        if (materialId == 0) {
+            const auto *stage = task.stage(key);
+            QSqlQuery create(m_database);
+            create.prepare(QStringLiteral("INSERT INTO materials(code,name,category_id,unit,require_batch) "
+                "SELECT ?,?,id,'组',1 FROM material_categories WHERE code='SEMI' ON CONFLICT(code) DO NOTHING"));
+            create.addBindValue(task.receiptMaterialCode(key));
+            create.addBindValue(stage->name);
+            if (!create.exec()) {
+                setProductionError(errorMessage, QStringLiteral("创建组件半成品档案失败：%1").arg(create.lastError().text()));
+                return false;
+            }
+            if (!task.receiptMaterial(m_database, runId, key, materialId, errorMessage)) return false;
+            if (materialId <= 0) {
+                setProductionError(errorMessage, QStringLiteral("未找到新建的组件半成品档案。"));
+                return false;
+            }
+        }
+        if (receiptMaterialId) *receiptMaterialId = materialId;
     } else {
         QList<ProductionDemand> demands;
-        if (!task.demand(m_database, runId, document.productionStageKey, run.value(1).toDouble(), demands, errorMessage)) return false;
+        if (!task.demand(ProductionIssueHistory{}, document.productionStageKey, run.value(1).toDouble(), demands, errorMessage)) return false;
         QSet<qlonglong> stageMaterials;
         for (const auto &d : demands) stageMaterials.insert(d.materialId);
         for (const auto &line : document.lines) {
@@ -262,11 +283,7 @@ bool InventoryService::saveProductionStage(qlonglong documentId, qlonglong runId
             }
         }
     }
-    QSqlQuery snapshot(m_database);
-    snapshot.prepare(QStringLiteral("INSERT INTO production_task_boms(production_run_id,payload) VALUES(?,?) "
-                                    "ON CONFLICT(production_run_id) DO NOTHING"));
-    snapshot.addBindValue(runId); snapshot.addBindValue(task.payload());
-    if (!snapshot.exec()) { setProductionError(errorMessage, snapshot.lastError().text()); return false; }
+    if (!task.saveForPosting(m_database, runId, errorMessage)) return false;
     QSqlQuery link(m_database);
     link.prepare(QStringLiteral("INSERT INTO production_document_stages(document_id,production_run_id,stage_key) VALUES(?,?,?)"));
     link.addBindValue(documentId); link.addBindValue(runId); link.addBindValue(document.productionStageKey);

@@ -29,6 +29,7 @@ set(WMS_SOURCES
     src/import/XlsxExporter.cpp
     src/services/AttachmentService.cpp
     src/services/InventoryService.cpp
+    src/services/InventoryServiceLoans.cpp
     src/services/InventoryServiceDocuments.cpp
     src/services/InventoryServiceProduction.cpp
     src/services/InventoryServiceRevision.cpp
@@ -58,6 +59,7 @@ set(WMS_SOURCES
     src/ui/pages/InventoryCountPage.cpp
     src/ui/pages/InspectionPage.cpp
     src/ui/pages/LedgerPage.cpp
+    src/ui/pages/LoanPage.cpp
     src/ui/pages/MaterialPage.cpp
     src/ui/pages/MaterialPageProcessBom.cpp
     src/ui/pages/PlaceholderPage.cpp
@@ -73,6 +75,7 @@ set(WMS_SOURCES
     src/ui/pages/WarehousePage.cpp
     src/ui/widgets/StockLineTable.cpp
     src/ui/widgets/ComboBoxSearch.cpp
+    src/ui/widgets/ComboBoxSizing.cpp
     src/ui/widgets/TableExcelExport.cpp
     src/core/DatabaseConfig.h
     src/import/LegacyInventoryImporter.h
@@ -108,6 +111,7 @@ set(WMS_SOURCES
     src/ui/pages/InventoryCountPage.h
     src/ui/pages/InspectionPage.h
     src/ui/pages/LedgerPage.h
+    src/ui/pages/LoanPage.h
     src/ui/pages/MaterialPage.h
     src/ui/pages/PlaceholderPage.h
     src/ui/pages/ProductionIssuePage.h
@@ -122,6 +126,7 @@ set(WMS_SOURCES
     src/ui/pages/WarehousePage.h
     src/ui/widgets/StockLineTable.h
     src/ui/widgets/ComboBoxSearch.h
+    src/ui/widgets/ComboBoxSizing.h
     src/ui/widgets/TableExcelExport.h
 )
 
@@ -151,6 +156,9 @@ set(WMS_RESOURCE_FILES
         database/migrations/023_production_stages.sql
         database/migrations/024_purchase_suppliers.sql
         database/migrations/025_flexible_production_issues.sql
+        database/migrations/026_material_loans.sql
+        database/migrations/027_issue_department.sql
+        database/migrations/028_inspection_refunds.sql
         resources/PdfPreview.qml
         resources/styles.qss
 )
@@ -192,28 +200,33 @@ set(BUILD_TESTING OFF CACHE BOOL "Build project tests" FORCE)
 
 option(WMS_BUILD_SERVER "Build the PostgreSQL LAN business server" ON)
 if(WMS_BUILD_SERVER)
-    find_package(Qt6 6.5 REQUIRED COMPONENTS HttpServer)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS HttpServer Concurrent)
     qt_add_executable(WmsServer
         src/server/main.cpp src/server/LanDatabase.cpp src/server/LanDatabase.h
         src/server/ServerStartup.cpp src/server/ServerStartup.h
         src/server/LanServer.cpp src/server/LanServer.h src/core/PasswordHasher.cpp
+        src/server/WebPermissions.cpp src/server/WebPermissions.h
+        src/server/WebApi.cpp src/server/WebApi.h src/server/WebData.cpp src/server/WebData.h
+        src/server/WebDocuments.cpp src/server/WebCatalog.cpp src/server/WebFiles.cpp
+        src/import/XlsxExporter.cpp
         src/core/SystemProfile.cpp src/server/BusinessDatabase.cpp src/server/BusinessApi.cpp
         src/server/BusinessRpc.cpp src/network/QueryBridge.cpp src/network/RemoteBackend.cpp
         src/server/LegacyImport.cpp src/server/LegacyImport.h
         src/server/LegacySource.cpp src/server/LegacySource.h src/database/SchemaMigrator.cpp
         src/services/InventoryService.cpp src/services/InventoryServiceDocuments.cpp
+        src/services/InventoryServiceLoans.cpp
         src/services/InventoryServiceProduction.cpp src/services/InventoryServiceRevision.cpp
         src/services/ProductionTask.cpp src/services/ProcessBom.cpp
         src/services/InspectionService.cpp src/services/UserService.cpp
         src/services/AttachmentService.cpp src/services/ShipmentReceiptService.cpp)
-    qt_add_resources(WmsServer "business_schema" PREFIX "/" FILES database/postgresql/business-schema.json database/postgresql/legacy-merge.sql database/postgresql/025_flexible_production_issues.sql)
+    qt_add_resources(WmsServer "business_schema" PREFIX "/" FILES database/postgresql/business-schema.json database/postgresql/legacy-merge.sql database/postgresql/025_flexible_production_issues.sql database/postgresql/026_material_loans.sql)
     qt_add_resources(WmsServer "inventory_web" PREFIX "/" FILES resources/web/inventory.html)
     set(WMS_LEGACY_SCHEMA_RESOURCES ${WMS_RESOURCE_FILES})
     list(FILTER WMS_LEGACY_SCHEMA_RESOURCES INCLUDE REGEX "^database/")
     qt_add_resources(WmsServer "legacy_schema" PREFIX "/" FILES ${WMS_LEGACY_SCHEMA_RESOURCES})
     target_compile_definitions(WmsServer PRIVATE WMS_SERVER_BUILD)
     target_include_directories(WmsServer PRIVATE src)
-    target_link_libraries(WmsServer PRIVATE Qt6::Core Qt6::Sql Qt6::Network Qt6::HttpServer)
+    target_link_libraries(WmsServer PRIVATE Qt6::Core Qt6::Sql Qt6::Network Qt6::HttpServer Qt6::Concurrent)
     if(MSVC)
         target_compile_options(WmsServer PRIVATE /utf-8 /W4)
     else()

@@ -16,6 +16,14 @@ compiler=Path('D:/Qt/Tools/mingw1120_64/bin/g++.exe')
 test_name=sys.argv[1] if len(sys.argv)>1 else 'transfer_page_smoke'
 destinations = {'transfer_page_smoke': 'transfer-ui-test', 'inbound_supplier_smoke': 'inbound-supplier',
                 'json_form_smoke': 'json-form-test', 'process_bom_hierarchy_smoke': 'process-bom-test'}
+destinations['loan_inventory_smoke'] = 'loan-inventory-test'
+destinations['department_issue_smoke'] = 'department-issue-test'
+destinations['material_loan_service_smoke'] = 'loan-service-test'
+destinations['component_history_smoke'] = 'component-history-test'
+destinations['receipt_page_smoke'] = 'receipt-page-test'
+destinations['receipt_stage_service_smoke'] = 'receipt-stage-service-test'
+destinations['receipt_trace_smoke'] = 'receipt-trace-test'
+destinations['inspection_refund_smoke'] = 'inspection-refund-test'
 if test_name not in destinations:
     raise ValueError('Unknown UI test')
 out=ROOT/'outputs'/destinations[test_name]

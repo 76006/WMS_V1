@@ -1,4 +1,5 @@
 #include "services/ProcessBom.h"
+#include "services/OpeningInventoryHistory.h"
 #include "import/LegacyInventoryImporter.h"
 
 #include <QDir>
@@ -289,7 +290,8 @@ LegacyImportRow makeRow(const QString &sheet, int row, const QString &code,
     }
     bool ok = false;
     result.quantity = result.rawQuantity.toDouble(&ok);
-    if (!ok) {
+    result.quantityProvided = ok && std::isfinite(result.quantity) && result.quantity >= 0;
+    if (!ok || !std::isfinite(result.quantity)) {
         result.status = LegacyImportStatus::Error;
         result.message = QStringLiteral("库存数量不是有效数字");
     } else if (result.quantity < 0.0) {
@@ -432,6 +434,7 @@ void aggregateImportableRows(QList<LegacyImportRow> *rows)
         }
         LegacyImportRow &existing = result[group->position];
         existing.quantity += row.quantity;
+        existing.quantityProvided |= row.quantityProvided;
         existing.rawQuantity = QString::number(existing.quantity, 'g', 15);
         // 合并的来源中只要有一个是警告，合并结果就保持警告状态并保留原因。
         if (row.status == LegacyImportStatus::Warning) {
@@ -590,6 +593,7 @@ bool MaterialExcelImporter::parseFile(const QString &filePath,
     const int processingColumn = columnFor({QStringLiteral("加工方式")});
     const int unitColumn = columnFor({QStringLiteral("单位")});
     const int usageColumn = columnFor({QStringLiteral("单台用量")});
+    const int archiveUsageColumn = columnFor({QStringLiteral("档案单台用量")});
     const int currentStockColumn = columnFor({QStringLiteral("现有库存"), QStringLiteral("库存数量")});
     const int minimumColumn = columnFor({QStringLiteral("最低库存")});
     const int warehouseColumn = columnFor({QStringLiteral("默认仓库编码"), QStringLiteral("默认仓库")});
@@ -634,11 +638,19 @@ bool MaterialExcelImporter::parseFile(const QString &filePath,
         row.materialCode = valueAt(sourceRow, codeColumn).toUpper();
         row.materialName = valueAt(sourceRow, nameColumn);
         row.specification = valueAt(sourceRow, specificationColumn);
+        row.specificationProvided = specificationColumn > 0;
+        row.brandProvided = brandColumn > 0;
+        row.minimumStockProvided = minimumColumn > 0;
+        row.warehouseProvided = warehouseColumn > 0;
+        row.locationProvided = locationColumn > 0;
+        row.notesProvided = notesColumn > 0;
         row.categoryCode = valueAt(sourceRow, categoryColumn).toUpper();
         row.processingMethod = valueAt(sourceRow, processingColumn);
         row.processingMethodProvided = processingColumn > 0;
         row.unit = valueAt(sourceRow, unitColumn);
-        row.unitUsageProvided = usageColumn > 0;
+        // 导出表中有工艺用量的行另存档案原值，回导时不用成品配方覆盖物料档案。
+        const QString archiveUsage = valueAt(sourceRow, archiveUsageColumn);
+        row.unitUsageProvided = usageColumn > 0 || !archiveUsage.isEmpty();
         row.defaultWarehouseCode = valueAt(sourceRow, warehouseColumn).toUpper();
         row.defaultLocationCode = valueAt(sourceRow, locationColumn).toUpper();
         row.inventoryBatch = valueAt(sourceRow, inventoryBatchColumn).toUpper();
@@ -660,7 +672,7 @@ bool MaterialExcelImporter::parseFile(const QString &filePath,
                 appendMaterialMessage(&row, MaterialImportStatus::Error,
                                       QStringLiteral("最低库存必须是大于等于0的数字"));
         }
-        const QString usageText = valueAt(sourceRow, usageColumn);
+        const QString usageText = archiveUsage.isEmpty() ? valueAt(sourceRow, usageColumn) : archiveUsage;
         if (!usageText.isEmpty()) {
             bool ok = false;
             row.unitUsage = usageText.toDouble(&ok);
@@ -789,8 +801,11 @@ void MaterialExcelImporter::validateReferences(QSqlDatabase database,
             materialExists = true;
             const qlonglong materialId = existing.value(0).toLongLong();
             QSqlQuery used(database);
-            used.prepare(QStringLiteral(
-                "SELECT EXISTS(SELECT 1 FROM business_document_items WHERE material_id=?)"));
+            used.prepare(OpeningInventoryHistory::reversedHistoryCte() + QStringLiteral(
+                "SELECT EXISTS(SELECT 1 FROM business_document_items WHERE material_id=?), "
+                "EXISTS(SELECT 1 FROM business_document_items WHERE material_id=? "
+                "AND document_id NOT IN (SELECT id FROM reversed_history))"));
+            used.addBindValue(materialId);
             used.addBindValue(materialId);
             if (!used.exec() || !used.next()) {
                 appendMaterialMessage(&row, MaterialImportStatus::Error,
@@ -798,6 +813,7 @@ void MaterialExcelImporter::validateReferences(QSqlDatabase database,
                 continue;
             }
             hasBusinessRecords = used.value(0).toBool();
+            const bool hasOtherRecords = used.value(1).toBool();
             QSqlQuery stock(database);
             stock.prepare(QStringLiteral(
                 "SELECT COALESCE(SUM(quantity),0) FROM stock_balances WHERE material_id=?"));
@@ -849,8 +865,8 @@ void MaterialExcelImporter::validateReferences(QSqlDatabase database,
                     QStringLiteral("已有历史业务，新的批次/SN管理方式将从后续业务开始生效"));
             }
             if (row.currentStockProvided && row.currentStock > 0.0000001) {
-                row.importCurrentStock = !hasBusinessRecords;
-                if (hasBusinessRecords) {
+                row.importCurrentStock = !hasOtherRecords;
+                if (hasOtherRecords) {
                     appendMaterialMessage(&row, MaterialImportStatus::Warning,
                         QStringLiteral("物料已有库存业务，现有库存仅作核对、不重复入账"));
                 }
@@ -1028,40 +1044,46 @@ bool importMaterialRows(QSqlDatabase database,
         QSqlQuery existing(database);
         existing.prepare(QStringLiteral("SELECT id FROM materials WHERE code=?"));
         existing.addBindValue(row.materialCode);
-        const bool exists = existing.exec() && existing.next();
+        if (!existing.exec()) {
+            setImportError(errorMessage, existing.lastError().text());
+            rollbackIfOwned();
+            return false;
+        }
+        const bool exists = existing.next();
         const qlonglong materialId = exists ? existing.value(0).toLongLong() : 0;
+        QStringList columns;
+        QVariantList values;
+        auto field = [&](const QString &column, const QVariant &value, bool provided = true) {
+            if (!exists || provided) {
+                columns.append(column);
+                values.append(value);
+            }
+        };
+        if (!exists) field(QStringLiteral("code"), row.materialCode);
+        field(QStringLiteral("name"), row.materialName);
+        field(QStringLiteral("specification"), databaseText(row.specification), row.specificationProvided);
+        field(QStringLiteral("category_id"), category.value(0));
+        field(QStringLiteral("brand"), databaseText(row.brand), row.brandProvided);
+        field(QStringLiteral("unit"), row.unit);
+        field(QStringLiteral("unit_usage"), row.unitUsage, row.unitUsageProvided);
+        field(QStringLiteral("processing_method"), databaseText(row.processingMethod), row.processingMethodProvided);
+        field(QStringLiteral("minimum_stock"), row.minimumStock, row.minimumStockProvided);
+        field(QStringLiteral("default_warehouse_id"), warehouseId, row.warehouseProvided);
+        field(QStringLiteral("default_location_id"), locationId, row.warehouseProvided || row.locationProvided);
+        field(QStringLiteral("require_batch"), row.requireBatch, row.requireBatchProvided);
+        field(QStringLiteral("require_serial"), row.requireSerial, row.requireSerialProvided);
+        field(QStringLiteral("notes"), databaseText(row.notes), row.notesProvided);
+        field(QStringLiteral("is_active"), row.isActive, row.isActiveProvided);
         QSqlQuery save(database);
         if (exists) {
-            save.prepare(QStringLiteral(
-                "UPDATE materials SET name=?,specification=?,category_id=?,brand=?,unit=?,unit_usage=?,"
-                "processing_method=?,minimum_stock=?,default_warehouse_id=?,default_location_id=?,"
-                "require_batch=?,require_serial=?,notes=?,is_active=?,updated_at=? WHERE id=?"));
+            field(QStringLiteral("updated_at"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+            save.prepare(QStringLiteral("UPDATE materials SET %1=? WHERE id=?").arg(columns.join(QStringLiteral("=?,"))));
+            values.append(materialId);
         } else {
-            save.prepare(QStringLiteral(
-                "INSERT INTO materials(code,name,specification,category_id,brand,unit,unit_usage,"
-                "processing_method,minimum_stock,default_warehouse_id,default_location_id,"
-                "require_batch,require_serial,notes,is_active) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
-            save.addBindValue(row.materialCode);
+            save.prepare(QStringLiteral("INSERT INTO materials(%1) VALUES(%2)")
+                         .arg(columns.join(','), QStringList(columns.size(), QStringLiteral("?")).join(',')));
         }
-        save.addBindValue(row.materialName);
-        save.addBindValue(databaseText(row.specification));
-        save.addBindValue(category.value(0));
-        save.addBindValue(databaseText(row.brand));
-        save.addBindValue(row.unit);
-        save.addBindValue(row.unitUsage);
-        save.addBindValue(databaseText(row.processingMethod));
-        save.addBindValue(row.minimumStock);
-        save.addBindValue(warehouseId);
-        save.addBindValue(locationId);
-        save.addBindValue(row.requireBatch);
-        save.addBindValue(row.requireSerial);
-        save.addBindValue(databaseText(row.notes));
-        save.addBindValue(row.isActive);
-        if (exists) {
-            save.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
-            save.addBindValue(materialId);
-        }
+        for (const auto &value : values) save.addBindValue(value);
         if (!save.exec()) {
             setImportError(errorMessage, QStringLiteral("第%1行物料保存失败：%2")
                                            .arg(row.sourceRow).arg(save.lastError().text()));

@@ -35,7 +35,8 @@ private slots:
 
 private:
     bool promptCodeAndName(const QString &title, QString *code, QString *name,
-                           const QString &initialCode = {}, const QString &initialName = {});
+                           const QString &initialCode = {}, const QString &initialName = {},
+                           QString *issueDepartment = nullptr);
     bool writeAudit(const QString &action, const QString &entityType,
                     qlonglong entityId, const QString &detail);
     qlonglong selectedWarehouseId() const;

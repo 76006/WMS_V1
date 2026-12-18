@@ -1,16 +1,24 @@
 #include "ui/pages/MaterialPage.h"
+#include "services/ProductionTask.h"
 
 #include <QComboBox>
 #include <QFile>
 #include <QFileDialog>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSqlQueryModel>
+#include <QStandardItemModel>
 #include <QTabBar>
+#include <QTableView>
 #include <QJsonObject>
 #include <QJsonDocument>
 #include "import/LegacyInventoryImporter.h"
 #include <QTreeWidget>
+#include <algorithm>
 #include <functional>
 
 namespace {
@@ -48,11 +56,177 @@ bool replaceMaterialTree(QSqlDatabase db, qlonglong productId, const ProcessBom 
     return BomExcelImporter::replaceHierarchyInTransaction(db, productId, hierarchy, materialIds, &error);
 }
 
+void collectUnitUsage(const QList<ProcessBomItem> &nodes, double parentQuantity,
+                      QHash<QString, double> &byCode)
+{
+    for (const auto &node : nodes) {
+        const double quantity = parentQuantity * node.quantity;
+        if (!node.code.isEmpty()) byCode[node.code.toUpper()] += quantity;
+        collectUnitUsage(node.items, quantity, byCode);
+    }
+}
+
 }
 
 bool MaterialPage::processView() const
 {
     return m_viewTabs->currentIndex() == 1;
+}
+
+void MaterialPage::updateMaterialActions()
+{
+    bool hasArchive = true;
+    if (m_viewTabs->currentIndex() == 2) {
+        const auto selected = m_table->selectionModel()->selectedRows(0);
+        hasArchive = !selected.isEmpty() && std::all_of(selected.cbegin(), selected.cend(),
+            [](const QModelIndex &index) { return index.data().toLongLong() > 0; });
+    }
+    for (auto *button : {m_editButton, m_deleteButton, m_batchEditButton})
+        button->setEnabled(hasArchive && m_session.canManageMaterials());
+    m_editStockButton->setEnabled(hasArchive && m_session.canManageWarehouse());
+}
+
+QVariant MaterialPage::CatalogComponent::unitUsage(const QVariant &archiveUsage) const
+{
+    if (usageByProduct.isEmpty()) return archiveUsage;
+    if (usageByProduct.size() == 1) return usageByProduct.first();
+    QStringList usage;
+    for (auto it = usageByProduct.cbegin(); it != usageByProduct.cend(); ++it)
+        usage.append(QStringLiteral("%1：%2").arg(it.key()).arg(it.value(), 0, 'g', 12));
+    return usage.join(QStringLiteral("、"));
+}
+
+QMap<QString, MaterialPage::CatalogComponent> MaterialPage::catalogComponents(
+    const QSqlQueryModel &archive, bool semiOnly, bool includeNamedOutputs, QStringList &errors) const
+{
+    QSqlQuery products(m_database);
+    if (archive.lastError().isValid() ||
+        !products.exec(QStringLiteral("SELECT p.product_material_id,m.code,m.name,p.payload FROM process_boms p "
+                                      "JOIN materials m ON m.id=p.product_material_id ORDER BY m.code"))) {
+        errors.append(archive.lastError().isValid() ? archive.lastError().text() : products.lastError().text());
+        return {};
+    }
+    QHash<qlonglong, int> archiveRows;
+    QMap<QString, CatalogComponent> components;
+    for (int row = 0; row < archive.rowCount(); ++row) {
+        archiveRows.insert(archive.index(row, 0).data().toLongLong(), row);
+        if (!semiOnly) components[archive.index(row, 1).data().toString().toUpper()].archiveRow = row;
+    }
+    while (products.next()) {
+        const QString code = products.value(1).toString();
+        const QString product = code + QStringLiteral(" - ") + products.value(2).toString();
+        ProcessBom bom;
+        QString error;
+        if (!ProcessBom::parse(products.value(3).toString().toUtf8(), bom, error)) {
+            errors.append(product + QStringLiteral("：") + error);
+            continue;
+        }
+        QHash<QString, double> recipeUsage;
+        recipeUsage.insert(code.toUpper(), 1.0);
+        collectUnitUsage(bom.groups, 1.0, recipeUsage);
+        if (!semiOnly) {
+            for (auto it = recipeUsage.cbegin(); it != recipeUsage.cend(); ++it) {
+                auto found = components.find(it.key());
+                if (found != components.end()) found->usageByProduct.insert(product, it.value());
+            }
+            // Named process outputs may be linked to an archive even though the recipe
+            // has no material code for the group. Reuse the posting rules for that link.
+            if (!includeNamedOutputs
+                || std::none_of(bom.groups.cbegin(), bom.groups.cend(),
+                                [](const ProcessBomItem &node) { return node.code.isEmpty(); })) continue;
+        }
+        ProductionTask task;
+        if (!ProductionTask::loadCurrentProcessBom(m_database, products.value(0).toLongLong(), task, &error)) {
+            errors.append(product + QStringLiteral("：") + error);
+            continue;
+        }
+        QHash<QString, double> receiptUsage;
+        for (const auto &stage : task.receiptStages()) {
+            if (stage.key == QStringLiteral("0")) continue;
+            qlonglong id = 0;
+            if (!task.receiptMaterial(m_database, 0, stage.key, id, &error, true)) {
+                errors.append(product + QStringLiteral(" / ") + stage.name + QStringLiteral("：") + error);
+                continue;
+            }
+            const int row = archiveRows.value(id, -1);
+            if (!semiOnly && row < 0) continue;
+            if (id > 0 && row < 0) {
+                errors.append(QStringLiteral("%1 的物料档案已变化，请刷新。").arg(stage.name));
+                continue;
+            }
+            const QString code = id > 0 ? archive.index(row, 1).data().toString()
+                                        : task.receiptMaterialCode(stage.key);
+            const auto key = code.toUpper();
+            auto &component = components[key];
+            component.archiveRow = row;
+            if (!component.names.contains(stage.name)) component.names.append(stage.name);
+            receiptUsage[key] += stage.perMachine;
+        }
+        for (auto it = receiptUsage.cbegin(); it != receiptUsage.cend(); ++it) {
+            components[it.key()].usageByProduct[product] = recipeUsage.value(it.key(), it.value());
+        }
+    }
+
+    return components;
+}
+
+void MaterialPage::refreshCatalog(const QStringList &headers, bool semiOnly)
+{
+    m_catalogModel->clear();
+    m_catalogModel->setHorizontalHeaderLabels(headers + QStringList{QStringLiteral("适用成品")});
+    m_catalogModel->horizontalHeaderItem(8)->setToolTip(QStringLiteral(
+        "显示各成品当前工艺BOM的累计用量。未列入工艺BOM的物料显示档案中维护的单台用量。"));
+    m_countLabel->setToolTip({});
+    QStringList errors;
+    const auto components = catalogComponents(*m_model, semiOnly, !m_categoryCombo->currentData().isValid(), errors);
+    const QString search = m_searchEdit->text().trimmed();
+    const QVariant status = m_statusCombo->currentData();
+    for (auto it = components.cbegin(); it != components.cend(); ++it) {
+        const auto &component = it.value();
+        QList<QVariant> values(headers.size());
+        if (component.archiveRow >= 0) {
+            for (int col = 0; col < headers.size(); ++col)
+                values[col] = m_model->index(component.archiveRow, col).data();
+        } else {
+            values[1] = it.key();
+            values[4] = QStringLiteral("半成品");
+            values[7] = QStringLiteral("组");
+            values[9] = 0;
+            values[12] = QStringLiteral("待建档");
+            values[17] = QStringLiteral("首次完工入库时建立物料档案");
+        }
+        if (semiOnly && status.isValid() && values[12].toString() !=
+            (status.toBool() ? QStringLiteral("正常") : QStringLiteral("停用"))) continue;
+        const QString archiveName = values[2].toString();
+        if (semiOnly) values[2] = component.names.join(QStringLiteral("、"));
+        const QStringList productsForComponent = component.usageByProduct.keys();
+        values.append(productsForComponent.join(QStringLiteral("、")));
+        const QStringList terms{values[1].toString(), values[2].toString(), archiveName,
+                                values[3].toString(), values[6].toString(), values.last().toString()};
+        if (semiOnly && !terms.join(QLatin1Char('\n')).contains(search, Qt::CaseInsensitive)) continue;
+        values[8] = component.unitUsage(values[8]);
+        QList<QStandardItem *> row;
+        for (const auto &value : values) {
+            auto *item = new QStandardItem;
+            item->setData(value, Qt::DisplayRole);
+            row.append(item);
+        }
+        m_catalogModel->appendRow(row);
+    }
+    QString summary;
+    if (semiOnly) {
+        summary = QStringLiteral("当前显示 %1 条 / 工艺BOM半成品 %2 条").arg(m_catalogModel->rowCount()).arg(components.size());
+    } else {
+        QSqlQuery total(m_database);
+        summary = QStringLiteral("当前显示 %1 条").arg(m_catalogModel->rowCount());
+        if (total.exec(QStringLiteral("SELECT COUNT(*) FROM materials")) && total.next())
+            summary += QStringLiteral(" / 物料总数 %1 条").arg(total.value(0).toLongLong());
+    }
+    if (!errors.isEmpty()) {
+        summary += QStringLiteral("（%1 项读取异常）").arg(errors.size());
+        m_countLabel->setToolTip(errors.join(QLatin1Char('\n')));
+    }
+    m_countLabel->setText(summary);
 }
 
 bool MaterialPage::saveBomTree(qlonglong productId, const ProcessBom &bom, const QString *expected,

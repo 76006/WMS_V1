@@ -323,9 +323,6 @@ void StockInPage::submit()
     const qlonglong inspectionNoticeId = m_inspectionCombo->currentData().toLongLong();
 
     OfficeTemplateDocument inboundForm;
-    inboundForm.kind = m_typeCombo->currentData().toString() == QStringLiteral("SCWG")
-        ? OfficeFormKind::FinishedGoodsInbound
-        : OfficeFormKind::RawMaterialInbound;
     inboundForm.documentDate = m_dateEdit->date();
     inboundForm.documentNumber = QStringLiteral("提交后自动生成");
     inboundForm.fields.insert(QStringLiteral("handler"), m_handlerEdit->text().trimmed());
@@ -333,6 +330,9 @@ void StockInPage::submit()
     inboundForm.fields.insert(QStringLiteral("purpose"), m_purposeEdit->text().trimmed());
     inboundForm.fields.insert(QStringLiteral("notes"), m_notesEdit->toPlainText().trimmed());
     inboundForm.lines = OfficeTemplateService::materialLines(m_database, lines, &error);
+    inboundForm.kind = m_typeCombo->currentData().toString() == QStringLiteral("SCWG")
+        ? OfficeTemplateService::productionInboundKind({}, inboundForm.lines)
+        : OfficeFormKind::RawMaterialInbound;
     if (inboundForm.lines.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("无法填写入库单模板"), error);
         return;

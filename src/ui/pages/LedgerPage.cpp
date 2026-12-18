@@ -66,6 +66,8 @@ LedgerPage::LedgerPage(QSqlDatabase database, Session session, QWidget *parent)
     m_typeCombo->addItem(QStringLiteral("其他入库"), QStringLiteral("QTRK"));
     m_typeCombo->addItem(QStringLiteral("期初入库"), QStringLiteral("QC"));
     m_typeCombo->addItem(QStringLiteral("生产领料"), QStringLiteral("SCLL"));
+    m_typeCombo->addItem(QStringLiteral("借料出库"), QStringLiteral("MATERIAL_LOAN_OUT"));
+    m_typeCombo->addItem(QStringLiteral("借料归还"), QStringLiteral("MATERIAL_LOAN_RETURN"));
     m_typeCombo->addItem(QStringLiteral("售后领料"), QStringLiteral("SHLL"));
     m_typeCombo->addItem(QStringLiteral("研发领料"), QStringLiteral("YFLL"));
     m_typeCombo->addItem(QStringLiteral("其他领料"), QStringLiteral("QTLL"));
@@ -148,7 +150,9 @@ void LedgerPage::refresh()
     const QString keyword = QStringLiteral("%%1%").arg(m_searchEdit->text().trimmed());
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
-        "SELECT l.id, i.id, d.id, l.occurred_at, l.business_type, d.document_no, "
+        "SELECT l.id, i.id, d.id, l.occurred_at, CASE l.business_type "
+        "WHEN 'MATERIAL_LOAN_OUT' THEN '借料出库' WHEN 'MATERIAL_LOAN_RETURN' THEN '借料归还' "
+        "ELSE l.business_type END, d.document_no, "
         "m.code, m.name, l.batch_no, "
         "COALESCE((SELECT group_concat(sn.serial_no, ', ') FROM inventory_ledger_serials ils "
         " JOIN serial_numbers sn ON sn.id=ils.serial_id WHERE ils.ledger_id=l.id), ''), "
@@ -222,6 +226,9 @@ void LedgerPage::updateActionState()
         if (sourceType == QStringLiteral("CX")) {
             enabled = false;
             reason = QStringLiteral("撤销单（CX）为反向单据，不能再次撤销；如需恢复请在原业务中重新办理");
+        } else if (sourceType == QStringLiteral("MATERIAL_LOAN_OUT") || sourceType == QStringLiteral("MATERIAL_LOAN_RETURN")) {
+            enabled = false;
+            reason = QStringLiteral("请在借料管理中办理借料归还");
         } else if (!allowedOwner) reason = QStringLiteral("只有管理员或原单创建人可以撤销");
         else if (direction != QStringLiteral("IN") && direction != QStringLiteral("OUT"))
             reason = QStringLiteral("调拨流水需在调拨页面撤销");

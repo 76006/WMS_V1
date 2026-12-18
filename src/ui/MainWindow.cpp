@@ -16,6 +16,7 @@
 #include "ui/pages/InventoryCountPage.h"
 #include "ui/pages/InspectionPage.h"
 #include "ui/pages/LedgerPage.h"
+#include "ui/pages/LoanPage.h"
 #include "ui/pages/MaterialPage.h"
 #include "ui/pages/PlaceholderPage.h"
 #include "ui/pages/ProductionIssuePage.h"
@@ -51,6 +52,7 @@
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QTextEdit>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <utility>
@@ -131,6 +133,9 @@ void MainWindow::buildUi()
     m_userLabel->setObjectName(QStringLiteral("mutedText"));
     topLayout->addWidget(m_pageTitle);
     topLayout->addStretch();
+    auto *loanReminder = new QPushButton(topBar);
+    loanReminder->hide();
+    topLayout->addWidget(loanReminder);
     topLayout->addWidget(exportButton);
     topLayout->addSpacing(8);
     topLayout->addWidget(refreshButton);
@@ -171,6 +176,7 @@ void MainWindow::buildUi()
     m_inventoryReportPage = new InventoryReportPage(m_database, m_stack);
     m_ledgerPage = new LedgerPage(m_database, m_session, m_stack);
     m_transferPage = new TransferPage(m_database, m_session, m_stack);
+    m_loanPage = new LoanPage(m_database, m_session, m_stack);
     m_countPage = new InventoryCountPage(m_database, m_session, m_stack);
     m_batchTracePage = new BatchTracePage(m_database, m_stack);
     m_serialTracePage = new SerialTracePage(m_database, m_stack);
@@ -190,6 +196,7 @@ void MainWindow::buildUi()
     add(QStringLiteral("出库管理"), m_stockOutPage, m_session.canManageWarehouse());
     add(QStringLiteral("发货查询"), m_shipmentQueryPage, m_session.canViewInventory());
     add(QStringLiteral("领料管理"), m_productionIssuePage, m_session.canPostProduction());
+    add(QStringLiteral("借料管理"), m_loanPage, m_session.canManageWarehouse() || m_session.canViewInventory());
     add(QStringLiteral("生产退料"), m_productionReturnPage, m_session.canPostProduction());
     add(QStringLiteral("成品/半成品入库"), m_finishedGoodsInPage, m_session.canPostProduction());
     add(QStringLiteral("库存查询"), m_inventoryPage, m_session.canViewInventory());
@@ -228,6 +235,31 @@ void MainWindow::buildUi()
             m_stockInPage, &StockInPage::refreshInspectionNotices);
     connect(m_stockOutPage, &StockOutPage::stockChanged, this, &MainWindow::refreshInventoryViews);
     connect(m_transferPage, &TransferPage::stockChanged, this, &MainWindow::refreshInventoryViews);
+    connect(m_loanPage, &LoanPage::stockChanged, this, &MainWindow::refreshInventoryViews);
+    if (m_session.canViewInventory() || m_session.canManageWarehouse()) {
+        auto updateReminder = [this, loanReminder] {
+            QSqlQuery query(m_database);
+            query.prepare(QStringLiteral("SELECT COUNT(*) FROM material_loans WHERE return_document_id IS NULL AND due_date<=?"));
+            query.addBindValue(QDate::currentDate().toString(Qt::ISODate));
+            if (!query.exec() || !query.next()) return;
+            const int count = query.value(0).toInt();
+            loanReminder->setText(QStringLiteral("借料到期待还（%1）").arg(count));
+            loanReminder->setVisible(count > 0);
+        };
+        connect(loanReminder, &QPushButton::clicked, this, [this, buttonGroup] {
+            const auto index = m_stack->indexOf(m_loanPage);
+            buttonGroup->button(index)->setChecked(true);
+            m_pageTitle->setText(QStringLiteral("借料管理"));
+            m_stack->setCurrentIndex(index);
+            m_loanPage->showDueLoans();
+        });
+        connect(m_loanPage, &LoanPage::stockChanged, this, updateReminder);
+        connect(m_systemSettingsPage, &SystemSettingsPage::businessDataCleared, this, updateReminder);
+        auto *timer = new QTimer(this);
+        connect(timer, &QTimer::timeout, this, updateReminder);
+        timer->start(60000);
+        updateReminder();
+    }
     connect(m_countPage, &InventoryCountPage::stockChanged, this, &MainWindow::refreshInventoryViews);
     connect(m_productionIssuePage, &ProductionIssuePage::stockChanged,
             this, &MainWindow::refreshInventoryViews);
@@ -274,6 +306,7 @@ void MainWindow::refreshCurrentPage()
     else if (page == m_inventoryReportPage) m_inventoryReportPage->refresh();
     else if (page == m_ledgerPage) m_ledgerPage->refresh();
     else if (page == m_transferPage) m_transferPage->refreshReferenceData();
+    else if (page == m_loanPage) m_loanPage->refresh();
     else if (page == m_countPage) m_countPage->refreshReferenceData();
     else if (page == m_batchTracePage) m_batchTracePage->refresh();
     else if (page == m_serialTracePage) m_serialTracePage->refresh();

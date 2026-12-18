@@ -29,6 +29,7 @@ QList<FieldDefinition> fieldDefinitions(const OfficeTemplateDocument &document)
     switch (document.kind) {
     case OfficeFormKind::RawMaterialInbound:
     case OfficeFormKind::FinishedGoodsInbound:
+    case OfficeFormKind::SemiFinishedInbound:
         return {};
     case OfficeFormKind::ProductionIssue: {
         const QString issueType = document.fields.value(QStringLiteral("issueType"),
@@ -98,6 +99,7 @@ DocumentTemplateDialog::DocumentTemplateDialog(OfficeTemplateDocument document, 
     if (!documentNotes.isEmpty()
         && (m_document.kind == OfficeFormKind::RawMaterialInbound
             || m_document.kind == OfficeFormKind::FinishedGoodsInbound
+            || m_document.kind == OfficeFormKind::SemiFinishedInbound
             || m_document.kind == OfficeFormKind::StockOutbound
             || m_document.kind == OfficeFormKind::ProductionIssue)) {
         for (OfficeTemplateLine &line : m_document.lines) {
@@ -185,6 +187,7 @@ DocumentTemplateDialog::DocumentTemplateDialog(OfficeTemplateDocument document, 
         break;
     case OfficeFormKind::RawMaterialInbound:
     case OfficeFormKind::FinishedGoodsInbound:
+    case OfficeFormKind::SemiFinishedInbound:
         headers = {QStringLiteral("序号"), QStringLiteral("日期"), QStringLiteral("物料编码"),
                    QStringLiteral("批号"), QStringLiteral("物料名称"), QStringLiteral("规格型号"),
                    QStringLiteral("单位"), QStringLiteral("数量"), QStringLiteral("备注")};
@@ -303,6 +306,7 @@ void DocumentTemplateDialog::populateLines()
         }
         case OfficeFormKind::RawMaterialInbound:
         case OfficeFormKind::FinishedGoodsInbound:
+        case OfficeFormKind::SemiFinishedInbound:
             values = {QString::number(row + 1),
                       m_document.documentDate.toString(QStringLiteral("yyyy-MM-dd")),
                       line.materialCode, line.batchNo, line.materialName, line.specification,

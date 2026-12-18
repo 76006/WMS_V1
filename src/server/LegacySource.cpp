@@ -2,6 +2,7 @@
 
 #include "core/SystemProfile.h"
 #include "database/SchemaMigrator.h"
+#include <QFile>
 #include <QFileInfo>
 #include <QSet>
 #include <QSqlError>
@@ -127,11 +128,39 @@ bool LegacySource::prepare(const QString &sourceFile, const QString &product, QS
         if (!fields.contains(field)) missing.insert(field);
     }
     if (expected.lastError().isValid()) return fail(error, expected.lastError().text());
-    if (missing == QSet<QString>{QStringLiteral("business_documents.issue_unit_count")}) {
-        // A complete pre-v25 layout can lack reliable migration history. Import reads
-        // the snapshot by column name; the destination already enforces the new key.
-        if (!check.exec(QStringLiteral("ALTER TABLE business_documents ADD COLUMN issue_unit_count NUMERIC")))
+    // Complete older layouts can lack migration history. Apply the additive fields
+    // on the temporary snapshot only; the PostgreSQL target owns its schema version.
+    QSet<QString> additiveFields = {"business_documents.issue_unit_count", "warehouses.issue_department"};
+    const bool lacksRefunds = missing.contains("inspection_result_items.refund_quantity")
+        && missing.contains("inspection_notice_items.refund_quantity");
+    if (lacksRefunds) {
+        additiveFields.insert("inspection_result_items.refund_quantity");
+        additiveFields.insert("inspection_notice_items.refund_quantity");
+    }
+    const bool lacksLoans = !fields.contains("material_loans.id") && !fields.contains("material_loan_renewals.id");
+    if (lacksLoans) {
+        for (const QString &field : missing) {
+            if (field.startsWith("material_loans.") || field.startsWith("material_loan_renewals."))
+                additiveFields.insert(field);
+        }
+    }
+    if (!missing.isEmpty() && (missing - additiveFields).isEmpty()) {
+        if (missing.contains("business_documents.issue_unit_count")
+            && !check.exec("ALTER TABLE business_documents ADD COLUMN issue_unit_count NUMERIC"))
             return fail(error, check.lastError().text());
+        QStringList resources;
+        if (lacksLoans) resources.append(QStringLiteral("026_material_loans.sql"));
+        if (missing.contains("warehouses.issue_department")) resources.append(QStringLiteral("027_issue_department.sql"));
+        if (lacksRefunds) resources.append(QStringLiteral("028_inspection_refunds.sql"));
+        for (const QString &resource : resources) {
+            QFile script(QStringLiteral(":/database/migrations/") + resource);
+            if (!script.open(QIODevice::ReadOnly)) return fail(error, script.errorString());
+            for (const auto &statement : QString::fromUtf8(script.readAll()).split(';', Qt::SkipEmptyParts)) {
+                const QString sql = statement.trimmed();
+                if (!sql.isEmpty() && !sql.startsWith("INSERT INTO schema_migrations") && !check.exec(sql))
+                    return fail(error, check.lastError().text());
+            }
+        }
     } else if (!missing.isEmpty()) {
         if (!SchemaMigrator::migrate(m_database, error) || !inspect(m_database, product, error)) return false;
     }

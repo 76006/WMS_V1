@@ -1,6 +1,8 @@
 #include "network/RemoteBackend.h"
 #include "network/BusinessWire.h"
 #include "services/InventoryService.h"
+#include "services/OpeningInventoryHistory.h"
+#include "services/InspectionStatus.h"
 
 #include "core/SystemProfile.h"
 
@@ -270,6 +272,10 @@ bool InventoryService::postStockDocument(const StockDocumentRequest &request,
         return false;
     }
     const QString type = request.documentType.trimmed().toUpper();
+    if (isLoanType(type)) {
+        setDocumentError(errorMessage, QStringLiteral("借料和归还请在借料管理中办理。"));
+        return false;
+    }
     if ((!inbound && request.inspectionNoticeId > 0)
         || (request.inspectionNoticeId > 0 && request.inspection.required)) {
         setDocumentError(errorMessage,
@@ -312,13 +318,38 @@ bool InventoryService::postStockDocument(const StockDocumentRequest &request,
         setDocumentError(errorMessage, QStringLiteral("分阶段领料请使用生产领料，完工入库必须关联生产任务。"));
         rollback(); return false;
     }
+    const bool issue = QStringList{
+        QStringLiteral("SCLL"), QStringLiteral("SHLL"),
+        QStringLiteral("YFLL"), QStringLiteral("QTLL")}.contains(type);
+    const QString numberRuleType = issue ? QStringLiteral("SCLL") : type;
+    const QString number = nextDocumentNumber(numberRuleType, request.documentDate, errorMessage);
+    const qlonglong documentId = number.isEmpty()
+        ? 0
+        : createDocument(number, type, inbound ? QStringLiteral("IN") : QStringLiteral("OUT"),
+                         request.documentDate, request.handlerName, request.purpose,
+                         request.notes, QVariant(), errorMessage);
+    qlonglong receiptMaterialId = 0;
+    if (documentId <= 0
+        || !(inbound && type == QStringLiteral("CPRK") && request.productionRunId > 0
+            ? setDocumentProductionContext(documentId, request.productionRunId, request.submissionToken, errorMessage)
+            : setDocumentSubmissionToken(documentId, request.submissionToken, errorMessage))
+        || !saveProductionStage(documentId, request.productionRunId, request, inbound, errorMessage, &receiptMaterialId)) {
+        rollback();
+        return false;
+    }
+    auto lines = request.lines;
+    if (receiptMaterialId > 0) {
+        for (auto &line : lines) line.materialId = receiptMaterialId;
+    }
     if (type == QStringLiteral("CPRK")) {
         QSqlQuery material(m_database);
         material.prepare(QStringLiteral("SELECT c.code FROM materials m JOIN material_categories c ON c.id=m.category_id WHERE m.id=? AND m.is_active=1"));
         if (!inbound || request.lines.isEmpty()) { rollback(); return false; }
-        for (const auto &line : request.lines) {
+        const bool component = !request.productionStageKey.isEmpty() && request.productionStageKey != QStringLiteral("0");
+        for (const auto &line : std::as_const(lines)) {
             material.bindValue(0, line.materialId);
-            if (!material.exec() || !material.next() || !QStringList{QStringLiteral("FINISHED"),QStringLiteral("SEMI")}.contains(material.value(0).toString())) {
+            if (!material.exec() || !material.next() || (material.value(0).toString() != QStringLiteral("SEMI")
+                && (component || material.value(0).toString() != QStringLiteral("FINISHED")))) {
                 setDocumentError(errorMessage, QStringLiteral("完工入库只能选择启用的成品或半成品。")); rollback(); return false;
             }
         }
@@ -336,29 +367,11 @@ bool InventoryService::postStockDocument(const StockDocumentRequest &request,
     InspectionNoticeSnapshot inspectionNotice;
     if (inbound && request.inspectionNoticeId > 0
         && !loadAndValidateInspectionNotice(m_database, request.inspectionNoticeId,
-                                            request.lines, &inspectionNotice, errorMessage)) {
+                                            lines, &inspectionNotice, errorMessage)) {
         rollback();
         return false;
     }
 
-    const bool issue = QStringList{
-        QStringLiteral("SCLL"), QStringLiteral("SHLL"),
-        QStringLiteral("YFLL"), QStringLiteral("QTLL")}.contains(type);
-    const QString numberRuleType = issue ? QStringLiteral("SCLL") : type;
-    const QString number = nextDocumentNumber(numberRuleType, request.documentDate, errorMessage);
-    const qlonglong documentId = number.isEmpty()
-        ? 0
-        : createDocument(number, type, inbound ? QStringLiteral("IN") : QStringLiteral("OUT"),
-                         request.documentDate, request.handlerName, request.purpose,
-                         request.notes, QVariant(), errorMessage);
-    if (documentId <= 0
-        || !(inbound && type == QStringLiteral("CPRK") && request.productionRunId > 0
-            ? setDocumentProductionContext(documentId, request.productionRunId, request.submissionToken, errorMessage)
-            : setDocumentSubmissionToken(documentId, request.submissionToken, errorMessage))
-        || !saveProductionStage(documentId, request.productionRunId, request, inbound, errorMessage)) {
-        rollback();
-        return false;
-    }
     if (inbound) {
         QSqlQuery supplier(m_database);
         supplier.prepare(QStringLiteral("UPDATE business_documents SET supplier=? WHERE id=?"));
@@ -469,8 +482,8 @@ bool InventoryService::postStockDocument(const StockDocumentRequest &request,
     }
 
     QSet<QString> identities;
-    for (int index = 0; index < request.lines.size(); ++index) {
-        StockMovementRequest movement = request.lines.at(index);
+    for (int index = 0; index < lines.size(); ++index) {
+        StockMovementRequest movement = lines.at(index);
         movement.documentType = type;
         movement.documentDate = request.documentDate;
         const QString identity = QStringLiteral("%1|%2|%3|%4")
@@ -589,13 +602,8 @@ bool InventoryService::postStockDocument(const StockDocumentRequest &request,
         }
         QSqlQuery useNotice(m_database);
         useNotice.prepare(QStringLiteral(
-            "UPDATE inspection_notices SET status=CASE "
-            "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
-            "AND i.unqualified_quantity>0.0000001) THEN 'PENDING' "
-            "WHEN EXISTS(SELECT 1 FROM inspection_notice_items i WHERE i.notice_id=inspection_notices.id "
-            "AND i.qualified_quantity-i.inbound_quantity>0.0000001) THEN 'QUALIFIED' "
-            "ELSE 'USED' END,linked_document_id=COALESCE(linked_document_id,?),updated_by=?,"
-            "updated_at=? WHERE id=? AND status<>'CANCELLED'"));
+            "UPDATE inspection_notices SET status=%1,linked_document_id=COALESCE(linked_document_id,?),"
+            "updated_by=?,updated_at=? WHERE id=? AND status<>'CANCELLED'").arg(inspectionNoticeStatusSql()));
         useNotice.addBindValue(documentId);
         useNotice.addBindValue(m_operatorId);
         useNotice.addBindValue(now);
@@ -646,7 +654,10 @@ bool InventoryService::importInitialInventory(const InitialInventoryRequest &req
     if (RemoteBackend::isRemote(m_database)) {
         QJsonObject arguments;
         arguments.insert("request",BusinessWire::Codec<InitialInventoryRequest>::put(request));
-        const auto reply=RemoteBackend::rpc(m_database,"InventoryService.importInitialInventory",arguments,errorMessage);
+        // A dedicated RPC keeps old servers from silently treating SET as a receipt.
+        const QString method = request.quantityMode.isEmpty() ? QStringLiteral("InventoryService.importInitialInventory")
+                                                               : QStringLiteral("InventoryService.importExcelInventory");
+        const auto reply=RemoteBackend::rpc(m_database,method,arguments,errorMessage);
         if(reply.contains("error")) return {};
         if(postedDocument) *postedDocument=BusinessWire::Codec<PostedDocument>::get(reply.value("postedDocument"));
         return BusinessWire::Codec<bool>::get(reply.value("result"));
@@ -684,26 +695,51 @@ bool InventoryService::importInitialInventoryInternal(const InitialInventoryRequ
         setDocumentError(errorMessage, QStringLiteral("期初库存导入资料不完整。"));
         return false;
     }
+    const bool setQuantity = request.quantityMode == QStringLiteral("SET");
+    if (!setQuantity && !request.quantityMode.isEmpty() && request.quantityMode != QStringLiteral("ADD")) {
+        setDocumentError(errorMessage, QStringLiteral("未知的库存数量处理方式。"));
+        return false;
+    }
     const auto rollbackIfOwned = [this, manageTransaction]() {
         if (manageTransaction) rollback();
     };
     if (!validateLocation(request.warehouseId, request.locationId, errorMessage)
         || (manageTransaction && !beginImmediate(errorMessage))) return false;
 
-    const QString number = nextDocumentNumber(QStringLiteral("QTRK"), request.documentDate,
+    const QString type = setQuantity ? QStringLiteral("PD") : QStringLiteral("QTRK");
+    const QString number = nextDocumentNumber(type, request.documentDate,
                                                errorMessage);
     const QString notes = QStringLiteral("期初库存导入：%1").arg(request.sourceFile);
     const qlonglong documentId = number.isEmpty()
         ? 0
-        : createDocument(number, QStringLiteral("QTRK"), QStringLiteral("IN"),
+        : createDocument(number, type, setQuantity ? QStringLiteral("ADJUST") : QStringLiteral("IN"),
                          request.documentDate, request.handlerName,
-                         QStringLiteral("期初库存导入"), notes, QVariant(), errorMessage);
-    if (documentId <= 0
-        || !setDocumentSubmissionToken(documentId, request.submissionToken, errorMessage)) {
+                         setQuantity ? QStringLiteral("按表格数量导入") : QStringLiteral("期初库存导入"),
+                         notes, QVariant(), errorMessage);
+    if (documentId <= 0) {
+        rollbackIfOwned();
+        return false;
+    }
+    if (request.quantityMode.isEmpty()) {
+        // 旧版撤销后仍保留原文件的提交标识。仅在重导这份文件的事务内释放它。
+        QSqlQuery releaseToken(m_database);
+        releaseToken.prepare(QStringLiteral("UPDATE business_documents SET submission_token=NULL "
+                                            "WHERE submission_token=? AND id IN (%1)")
+                                 .arg(OpeningInventoryHistory::reversedImports()));
+        releaseToken.addBindValue(request.submissionToken.trimmed());
+        if (!releaseToken.exec()) {
+            setDocumentError(errorMessage, releaseToken.lastError().text());
+            rollbackIfOwned();
+            return false;
+        }
+    }
+    if (!setDocumentSubmissionToken(documentId, request.submissionToken, errorMessage)) {
         rollbackIfOwned();
         return false;
     }
 
+    InventoryCountRequest countRequest;
+    countRequest.documentDate = request.documentDate;
     QSet<QString> identities;
     for (int index = 0; index < request.lines.size(); ++index) {
         const InitialInventoryLine &source = request.lines.at(index);
@@ -711,7 +747,7 @@ bool InventoryService::importInitialInventoryInternal(const InitialInventoryRequ
         const QString name = source.materialName.trimmed();
         const QString batchNo = source.batchNo.trimmed();
         // 期初库存允许为0（只建立物料档案），但不允许任何负数，小数点后的极小负值同样拒绝。
-        if (code.isEmpty() || name.isEmpty() || source.quantity < 0.0) {
+        if (code.isEmpty() || name.isEmpty() || !std::isfinite(source.quantity) || source.quantity < 0.0) {
             setDocumentError(errorMessage,
                              lineError(index + 1, QStringLiteral("物料编码、名称无效或数量为负数。")));
             rollbackIfOwned();
@@ -781,41 +817,62 @@ bool InventoryService::importInitialInventoryInternal(const InitialInventoryRequ
             materialId = insert.lastInsertId().toLongLong();
         }
 
-        // 零库存记录只建立/保留物料档案，不校验出入库规则，也不产生单据明细、库存、流水、SN或批次。
+        if (source.materialOnly) continue;
+        if (setQuantity) {
+            InventoryCountLine line;
+            line.materialId = materialId;
+            line.warehouseId = request.warehouseId;
+            line.locationId = request.locationId;
+            line.batchNo = batchNo;
+            line.actualQuantity = source.quantity;
+            line.differenceReason = QStringLiteral("按表格数量导入：%1 %2").arg(request.sourceFile, source.notes);
+            line.serialNumbers = source.serialNumbers;
+            line.serialNumbersSpecified = !line.serialNumbers.isEmpty();
+            countRequest.lines.append(line);
+            continue;
+        }
+        // 累加模式的零数量只建档。
         if (source.quantity <= DocumentQuantityTolerance) continue;
 
-        // 期初库存的权威防重：目标物料+仓库+库位+批次只要已有库存记录（即使数量为0），
-        // 就说明该批次已经入过账，必须改用库存盘点或正常出入库业务处理，整单回滚。
-        QSqlQuery existingBalance(m_database);
-        existingBalance.prepare(QStringLiteral(
-            "SELECT s.quantity,w.name,l.name FROM stock_balances s "
-            "JOIN warehouses w ON w.id=s.warehouse_id "
-            "JOIN locations l ON l.id=s.location_id "
-            "WHERE s.material_id=? AND s.warehouse_id=? AND s.location_id=? AND s.batch_no=?"));
-        existingBalance.addBindValue(materialId);
-        existingBalance.addBindValue(request.warehouseId);
-        existingBalance.addBindValue(request.locationId);
-        existingBalance.addBindValue(normalizedText(batchNo));
-        if (!existingBalance.exec()) {
-            setDocumentError(errorMessage, existingBalance.lastError().text());
-            rollbackIfOwned();
-            return false;
-        }
-        if (existingBalance.next()) {
-            setDocumentError(
-                errorMessage,
-                lineError(index + 1,
-                          QStringLiteral("物料 %1（批次 %2）在仓库 %3 库位 %4 已有库存记录"
-                                         "（当前数量 %5），期初库存不能重复导入；"
-                                         "请改用库存盘点或正常出入库业务处理。")
-                              .arg(code,
-                                   batchNo.isEmpty() ? QStringLiteral("无批次") : batchNo,
-                                   existingBalance.value(1).toString(),
-                                   existingBalance.value(2).toString(),
-                                   QString::number(existingBalance.value(0).toDouble(),
-                                                   'g', 12))));
-            rollbackIfOwned();
-            return false;
+        if (request.quantityMode.isEmpty()) {
+            // 仅允许重用已撤销期初单留下的零余额。正常领完、盘点归零等仍有业务流水。
+            QSqlQuery existingBalance(m_database);
+            existingBalance.prepare(OpeningInventoryHistory::reversedHistoryCte() + QStringLiteral(
+                "SELECT s.quantity,w.name,l.name FROM stock_balances s "
+                "JOIN warehouses w ON w.id=s.warehouse_id "
+                "JOIN locations l ON l.id=s.location_id "
+                "WHERE s.material_id=? AND s.warehouse_id=? AND s.location_id=? AND s.batch_no=? "
+                "AND (s.quantity<>0 OR NOT EXISTS (SELECT 1 FROM business_document_items i "
+                "WHERE i.document_id IN (SELECT id FROM reversed_imports) AND i.material_id=s.material_id "
+                "AND i.warehouse_id=s.warehouse_id AND i.location_id=s.location_id AND i.batch_no=s.batch_no) "
+                "OR EXISTS (SELECT 1 FROM inventory_ledger h WHERE h.material_id=s.material_id "
+                "AND h.warehouse_id=s.warehouse_id AND h.location_id=s.location_id AND h.batch_no=s.batch_no "
+                "AND h.document_id NOT IN (SELECT id FROM reversed_history)))"));
+            existingBalance.addBindValue(materialId);
+            existingBalance.addBindValue(request.warehouseId);
+            existingBalance.addBindValue(request.locationId);
+            existingBalance.addBindValue(normalizedText(batchNo));
+            if (!existingBalance.exec()) {
+                setDocumentError(errorMessage, existingBalance.lastError().text());
+                rollbackIfOwned();
+                return false;
+            }
+            if (existingBalance.next()) {
+                setDocumentError(
+                    errorMessage,
+                    lineError(index + 1,
+                              QStringLiteral("物料 %1（批次 %2）在仓库 %3 库位 %4 已有库存记录"
+                                             "（当前数量 %5），期初库存不能重复导入；"
+                                             "请改用库存盘点或正常出入库业务处理。")
+                                  .arg(code,
+                                       batchNo.isEmpty() ? QStringLiteral("无批次") : batchNo,
+                                       existingBalance.value(1).toString(),
+                                       existingBalance.value(2).toString(),
+                                       QString::number(existingBalance.value(0).toDouble(),
+                                                       'g', 12))));
+                rollbackIfOwned();
+                return false;
+            }
         }
 
         StockMovementRequest movement;
@@ -871,7 +928,8 @@ bool InventoryService::importInitialInventoryInternal(const InitialInventoryRequ
         }
     }
 
-    if (!finalizeDocument(documentId, errorMessage)
+    if ((setQuantity && !recordInventoryCount(documentId, number, countRequest, true, errorMessage))
+        || !finalizeDocument(documentId, errorMessage)
         || !writeAudit(QStringLiteral("IMPORT"), QStringLiteral("business_document"),
                        documentId, QStringLiteral("%1；%2 行").arg(number).arg(request.lines.size()),
                        errorMessage)
@@ -918,23 +976,37 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
         rollback();
         return false;
     }
+    if (!recordInventoryCount(documentId, number, request, false, errorMessage)
+        || !finalizeDocument(documentId, errorMessage) || !commit(errorMessage)) {
+        rollback();
+        return false;
+    }
+    if (postedDocument) {
+        postedDocument->documentId = documentId;
+        postedDocument->documentNumber = number;
+    }
+    return true;
+}
+
+bool InventoryService::recordInventoryCount(qlonglong documentId, const QString &number,
+                                            const InventoryCountRequest &request, bool useCurrentBalance,
+                                            QString *errorMessage)
+{
     QSqlQuery count(m_database);
     count.prepare(QStringLiteral(
         "INSERT INTO inventory_counts(document_id,status) VALUES(?,'DRAFT')"));
     count.addBindValue(documentId);
     if (!count.exec()) {
         setDocumentError(errorMessage, count.lastError().text());
-        rollback();
         return false;
     }
     const qlonglong countId = count.lastInsertId().toLongLong();
     QSet<QString> identities;
     int documentLine = 0;
     for (int index = 0; index < request.lines.size(); ++index) {
-        const InventoryCountLine &line = request.lines.at(index);
+        InventoryCountLine line = request.lines.at(index);
         if (line.actualQuantity < -DocumentQuantityTolerance) {
             setDocumentError(errorMessage, lineError(index + 1, QStringLiteral("实盘数量不能小于0。")));
-            rollback();
             return false;
         }
         const QString identity = QStringLiteral("%1|%2|%3|%4")
@@ -942,7 +1014,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                                      .arg(line.locationId).arg(line.batchNo.trimmed().toUpper());
         if (identities.contains(identity)) {
             setDocumentError(errorMessage, lineError(index + 1, QStringLiteral("盘点明细重复。")));
-            rollback();
             return false;
         }
         identities.insert(identity);
@@ -950,14 +1021,12 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
         const MaterialRules rules = materialRules(line.materialId, &detail);
         if (!rules.valid || !validateLocation(line.warehouseId, line.locationId, &detail)) {
             setDocumentError(errorMessage, lineError(index + 1, detail));
-            rollback();
             return false;
         }
         if (rules.requireBatch && line.batchNo.trimmed().isEmpty()) {
             setDocumentError(errorMessage,
                              lineError(index + 1,
                                        QStringLiteral("该物料启用了批次管理，必须填写批次号。")));
-            rollback();
             return false;
         }
         QSqlQuery current(m_database);
@@ -970,14 +1039,16 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
         current.addBindValue(normalizedText(line.batchNo));
         if (!current.exec()) {
             setDocumentError(errorMessage, lineError(index + 1, current.lastError().text()));
-            rollback();
             return false;
         }
         const double currentQuantity = current.next() ? current.value(0).toDouble() : 0.0;
+        if (useCurrentBalance) {
+            line.systemQuantity = currentQuantity;
+            if (rules.requireSerial && line.actualQuantity == 0.0) line.serialNumbersSpecified = true;
+        }
         if (std::abs(currentQuantity - line.systemQuantity) > DocumentQuantityTolerance) {
             setDocumentError(errorMessage,
                              lineError(index + 1, QStringLiteral("账面库存已变化，请刷新后重新盘点。")));
-            rollback();
             return false;
         }
         const double difference = line.actualQuantity - line.systemQuantity;
@@ -997,7 +1068,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                 setDocumentError(errorMessage,
                                  lineError(index + 1,
                                            QStringLiteral("SN管理物料的账面库存和目标库存必须是整数。")));
-                rollback();
                 return false;
             }
             if (std::abs(difference) > DocumentQuantityTolerance
@@ -1005,7 +1075,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                 setDocumentError(errorMessage,
                                  lineError(index + 1,
                                            QStringLiteral("SN管理物料发生差异时必须提供调整后的完整SN列表。")));
-                rollback();
                 return false;
             }
             if (line.serialNumbersSpecified) {
@@ -1021,7 +1090,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                                           ? QStringLiteral("SN不能为空。")
                                           : QStringLiteral("SN %1 重复。可用SN不能重复。")
                                                 .arg(serial)));
-                        rollback();
                         return false;
                     }
                     targetSet.insert(key);
@@ -1034,7 +1102,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                         lineError(index + 1,
                                   QStringLiteral("调整后SN数量（%1）必须等于目标库存（%2）。")
                                       .arg(targetSerials.size()).arg(targetQuantity)));
-                    rollback();
                     return false;
                 }
 
@@ -1056,7 +1123,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                         lineError(index + 1,
                                   QStringLiteral("读取当前在库SN失败：%1")
                                       .arg(serialQuery.lastError().text())));
-                    rollback();
                     return false;
                 }
                 while (serialQuery.next()) {
@@ -1088,7 +1154,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                     setDocumentError(errorMessage,
                                      lineError(index + 1,
                                                QStringLiteral("SN变化数量与库存差异不一致。")));
-                    rollback();
                     return false;
                 }
             }
@@ -1096,14 +1161,12 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
             setDocumentError(errorMessage,
                              lineError(index + 1,
                                        QStringLiteral("该物料未启用SN管理，不能提交SN列表。")));
-            rollback();
             return false;
         }
         if (std::abs(difference) > DocumentQuantityTolerance
             && line.differenceReason.trimmed().isEmpty()) {
             setDocumentError(errorMessage,
                              lineError(index + 1, QStringLiteral("存在盘点差异，必须填写差异原因。")));
-            rollback();
             return false;
         }
         // 批次档案与盘点差异无关：实盘为0也要落库，否则零库存批次的供应商等资料无法维护。
@@ -1133,7 +1196,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                                  lineError(index + 1,
                                            QStringLiteral("保存批次供应商失败：%1")
                                                .arg(batch.lastError().text())));
-                rollback();
                 return false;
             }
         }
@@ -1153,7 +1215,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
         countItem.addBindValue(normalizedText(line.differenceReason));
         if (!countItem.exec()) {
             setDocumentError(errorMessage, lineError(index + 1, countItem.lastError().text()));
-            rollback();
             return false;
         }
         if (rules.requireSerial && line.serialNumbersSpecified) {
@@ -1175,7 +1236,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                         lineError(index + 1,
                                   QStringLiteral("更新SN %1 的大小写失败：%2")
                                       .arg(rename.key(), updateSerial.lastError().text())));
-                    rollback();
                     return false;
                 }
             }
@@ -1254,7 +1314,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                 || !postSerialMovement(serialsToRemove, false)
                 || !postSerialMovement(serialsToAdd, true)) {
                 setDocumentError(errorMessage, lineError(index + 1, detail));
-                rollback();
                 return false;
             }
             continue;
@@ -1278,7 +1337,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
             || !changeBalance(line.materialId, line.warehouseId, line.locationId,
                               line.batchNo, difference, &before, &after, &detail)) {
             setDocumentError(errorMessage, lineError(index + 1, detail));
-            rollback();
             return false;
         }
         const bool gain = difference > 0.0;
@@ -1290,7 +1348,6 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
                          before, after, line.warehouseId, line.locationId,
                          line.differenceReason, &detail) <= 0) {
             setDocumentError(errorMessage, lineError(index + 1, detail));
-            rollback();
             return false;
         }
     }
@@ -1300,17 +1357,11 @@ bool InventoryService::postInventoryCount(const InventoryCountRequest &request,
         "UPDATE inventory_counts SET status='CONFIRMED',confirmed_at=? WHERE id=?"));
     confirm.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
     confirm.addBindValue(countId);
-    if (!confirm.exec() || !finalizeDocument(documentId, errorMessage)
+    if (!confirm.exec()
         || !writeAudit(QStringLiteral("COUNT"), QStringLiteral("inventory_count"),
-                       countId, number, errorMessage)
-        || !commit(errorMessage)) {
+                       countId, number, errorMessage)) {
         if (errorMessage && errorMessage->isEmpty()) *errorMessage = confirm.lastError().text();
-        rollback();
         return false;
-    }
-    if (postedDocument) {
-        postedDocument->documentId = documentId;
-        postedDocument->documentNumber = number;
     }
     return true;
 }

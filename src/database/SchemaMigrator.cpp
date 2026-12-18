@@ -22,7 +22,11 @@ struct SqlMigration {
 constexpr SqlMigration sqlMigrations[] = {
     {22, ":/database/migrations/022_process_boms.sql", "升级工艺BOM表"},
     {23, ":/database/migrations/023_production_stages.sql", "升级分阶段生产领料"},
-    {24, ":/database/migrations/024_purchase_suppliers.sql", "升级采购供应商记录"}
+    {24, ":/database/migrations/024_purchase_suppliers.sql", "升级采购供应商记录"},
+    {25, ":/database/migrations/025_flexible_production_issues.sql", "升级分次生产领料"},
+    {26, ":/database/migrations/026_material_loans.sql", "升级借料记录"},
+    {27, ":/database/migrations/027_issue_department.sql", "升级部门领料仓库"},
+    {28, ":/database/migrations/028_inspection_refunds.sql", "升级送检返修和退款处理"}
 };
 
 bool readApplicationId(QSqlDatabase database, int *applicationId, QString *errorMessage)
@@ -149,6 +153,10 @@ bool SchemaMigrator::migrate(QSqlDatabase database, QString *errorMessage)
         return false;
     }
     for (const auto &migration : sqlMigrations) {
+        if (migration.version == 25) {
+            if (!applyFlexibleProductionIssuesMigration(database, errorMessage)) return false;
+            continue;
+        }
         QSqlQuery applied(database);
         QString checkApplied = QStringLiteral("SELECT 1 FROM schema_migrations WHERE version=%1").arg(migration.version);
         // The standalone v22 installed flexible issues instead of process_boms.
@@ -163,7 +171,6 @@ bool SchemaMigrator::migrate(QSqlDatabase database, QString *errorMessage)
         if (!alreadyApplied && !executeSqlResource(database, QString::fromUtf8(migration.resource),
                 QString::fromUtf8(migration.description), errorMessage)) return false;
     }
-    if (!applyFlexibleProductionIssuesMigration(database, errorMessage)) return false;
     if (!ensureSystemIdentity(database, errorMessage)) {
         return false;
     }

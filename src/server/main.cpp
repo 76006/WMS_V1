@@ -2,6 +2,7 @@
 #include "server/ServerStartup.h"
 #include "server/LanServer.h"
 #include "server/BusinessApi.h"
+#include "server/WebPermissions.h"
 #include "server/LegacyImport.h"
 #include "server/LegacySource.h"
 #include "core/SystemProfile.h"
@@ -79,6 +80,10 @@ int main(int argc, char **argv)
         QTextStream(stdout) << "Initialized LAN schema for " << product << '\n'; return 0;
     }
     if (!database.verify(&error)) { QTextStream(stderr) << error << '\n'; return 4; }
+    if (!WebPermissions::initialize(database.connection(), &error)) {
+        QTextStream(stderr) << "Web permission initialization failed: " << error << '\n';
+        return 4;
+    }
     bool portOk = false;
     const QString portValue = parser.isSet("port") ? parser.value("port")
         : product == QStringLiteral("MEI_JING_LING") ? QStringLiteral("18081") : QStringLiteral("18080");

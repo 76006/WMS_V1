@@ -44,6 +44,7 @@ public slots:
     void setPurchaseMode(bool enabled);
     void setProductionUsageMode(bool enabled);
     void setIssueOptionsMode(bool enabled);
+    void setIssueType(const QString &issueType);
     // 选择送检单时使用送检明细中的物料—批号对应关系；关闭后恢复流水批号。
     void setInspectionBatchMode(bool enabled);
     // 适用于领料页面：删除最后一行后保持空表，由用户主动点击“添加物料”。
@@ -56,10 +57,12 @@ signals:
     void productionBomRequested();
 
 private:
+    bool fillProductionMaterials(const QList<QPair<qlonglong, double>> &materials,
+                                 const QHash<qlonglong, double> &remaining, QString *errorMessage);
     int rowForWidget(const QWidget *widget, int column) const;
     QComboBox *comboAt(int row, int column) const;
     void loadMaterials(QComboBox *combo, const QVariant &selected = {});
-    void loadWarehouses(int row);
+    void loadWarehouses(int row, bool preserveSelection = true);
     void loadLocations(int row);
     void loadBatches(int row);
     void assignAutomaticBatch(int row);
@@ -78,6 +81,7 @@ private:
     bool m_purchaseMode = false;
     bool m_productionUsageMode = false;
     bool m_issueOptionsMode = false;
+    QString m_issueType;
     bool m_inspectionBatchMode = false;
     QHash<qlonglong, QString> m_inspectionBatchNumbers;
     bool m_keepEmptyWhenNoRows = false;
